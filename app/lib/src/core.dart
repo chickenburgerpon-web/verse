@@ -32,6 +32,10 @@ class VerseCore extends ChangeNotifier {
   /// Peers connected right now, by link id.
   final Map<int, String> _linkPeers = {};
 
+  /// Set when nobody is nearby for a while and a VPN is on.
+  bool vpnHint = false;
+  DateTime? _aloneSince;
+
   /// Per transport: null when it works, otherwise what is wrong.
   final Map<String, String?> transportStatus = {};
 
@@ -60,8 +64,27 @@ class VerseCore extends ChangeNotifier {
     final ffi = VerseFfi.open('${dir.path}/verse.db', key);
     final phone = Platform.isAndroid || Platform.isIOS;
     final core = VerseCore._(ffi, [if (phone) Ble(), Lan()]);
-    core._ticker = Timer.periodic(const Duration(seconds: 5), (_) => core._call({'op': 'tick'}));
+    core._ticker = Timer.periodic(const Duration(seconds: 5), (_) => core._onTick());
     return core;
+  }
+
+  Future<void> _onTick() async {
+    _call({'op': 'tick'});
+    if (_linkPeers.isNotEmpty) {
+      _aloneSince = null;
+      if (vpnHint) {
+        vpnHint = false;
+        notifyListeners();
+      }
+      return;
+    }
+    _aloneSince ??= DateTime.now();
+    if (!vpnHint && DateTime.now().difference(_aloneSince!) > const Duration(seconds: 20)) {
+      if (await Lan.vpnActive()) {
+        vpnHint = true;
+        notifyListeners();
+      }
+    }
   }
 
   /// For tests: a core on an already opened database with given transports.

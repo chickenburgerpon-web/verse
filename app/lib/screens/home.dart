@@ -100,6 +100,15 @@ class _BluetoothBanner extends StatelessWidget {
                 ? 'Ищем устройства рядом: ${working.join(', ')}'
                 : 'Рядом устройств Verse: $nearbyCount'),
           ),
+        if (core.vpnHint)
+          MaterialBanner(
+            leading: const Icon(Icons.vpn_lock),
+            content: const Text(
+              'Включён VPN: он может скрывать устройства в вашей Wi‑Fi сети. '
+              'Включите в настройках VPN «Доступ к локальной сети» (Allow LAN) или выключите VPN.',
+            ),
+            actions: [TextButton(onPressed: core.startTransports, child: const Text('Понятно'))],
+          ),
         for (final e in broken.entries)
           MaterialBanner(
             leading: const Icon(Icons.portable_wifi_off),

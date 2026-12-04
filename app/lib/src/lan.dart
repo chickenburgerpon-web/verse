@@ -137,6 +137,19 @@ class Lan implements Transport {
   }
 
   List<InternetAddress> _localAddresses = [];
+
+  /// True if a VPN seems to be on. VPNs often hide the local network, so the
+  /// app can suggest enabling "allow LAN" in the VPN settings.
+  static Future<bool> vpnActive() async {
+    try {
+      final ifs = await NetworkInterface.list(includeLinkLocal: true);
+      final vpn = RegExp(r'^(tun|tap|utun|ppp|ipsec|wg|nordlynx|proton)', caseSensitive: false);
+      return ifs.any((i) =>
+          vpn.hasMatch(i.name) || i.name.toLowerCase().contains('vpn') || i.name.contains('WireGuard'));
+    } on SocketException {
+      return false;
+    }
+  }
   DateTime _addressesAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   Future<void> _refreshAddresses() async {
