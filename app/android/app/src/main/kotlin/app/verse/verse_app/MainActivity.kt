@@ -1,0 +1,66 @@
+package app.verse.verse_app
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+
+class MainActivity : FlutterActivity() {
+    private lateinit var ble: BleTransport
+    private var pendingStart: MethodChannel.Result? = null
+
+    private val blePermissions: Array<String>
+        get() = if (Build.VERSION.SDK_INT >= 31) {
+            arrayOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+            )
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        ble = BleTransport(applicationContext)
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        EventChannel(messenger, "verse/ble/events").setStreamHandler(ble)
+        MethodChannel(messenger, "verse/ble").setMethodCallHandler { call, result ->
+            if (call.method == "start") startWithPermissions(call, result) else ble.onMethodCall(call, result)
+        }
+    }
+
+    private fun missingPermissions() =
+        blePermissions.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+
+    private fun startWithPermissions(call: MethodCall, result: MethodChannel.Result) {
+        val missing = missingPermissions()
+        if (missing.isEmpty()) {
+            ble.onMethodCall(call, result)
+            return
+        }
+        pendingStart?.error("cancelled", "Запрос разрешений повторён", null)
+        pendingStart = result
+        requestPermissions(missing.toTypedArray(), REQUEST_BLE)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQUEST_BLE) return
+        val result = pendingStart ?: return
+        pendingStart = null
+        if (missingPermissions().isEmpty()) {
+            ble.onMethodCall(MethodCall("start", null), result)
+        } else {
+            result.error("no_permission", "Разрешите Verse доступ к устройствам рядом (Bluetooth)", null)
+        }
+    }
+
+    companion object {
+        private const val REQUEST_BLE = 42
+    }
+}
