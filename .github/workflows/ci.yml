@@ -75,6 +75,10 @@ jobs:
 
   app-windows:
     runs-on: windows-latest
+    env:
+      # The default build folder for the Rust core is nested so deep that
+      # MSVC fails on OpenSSL's long file paths. Build it in a short one.
+      CARGO_TARGET_DIR: C:\vt
     defaults:
       run:
         working-directory: app
