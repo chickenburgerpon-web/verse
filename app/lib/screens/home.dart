@@ -43,7 +43,7 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       body: Column(
         children: [
-          _BluetoothBanner(core: core, nearbyCount: nearby.length),
+          _BluetoothBanner(core: core, nearbyCount: core.nearbyLocal.length),
           Expanded(
             child: contacts.isEmpty
                 ? const Center(
@@ -88,17 +88,37 @@ class _BluetoothBanner extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final status = core.transportStatus;
-    final working = [for (final e in status.entries) if (e.value == null) e.key];
-    final broken = {for (final e in status.entries) if (e.value != null) e.key: e.value!};
+    final working = [
+      for (final e in status.entries)
+        if (e.value == null) e.key,
+    ];
+    final broken = {
+      for (final e in status.entries)
+        if (e.value != null) e.key: e.value!,
+    };
     return Column(
       children: [
         if (working.isNotEmpty)
           ListTile(
             dense: true,
             leading: Icon(Icons.wifi_tethering, color: scheme.primary),
-            title: Text(nearbyCount == 0
-                ? 'Ищем устройства рядом: ${working.join(', ')}'
-                : 'Рядом устройств Verse: $nearbyCount'),
+            title: Text(
+              nearbyCount == 0
+                  ? 'Ищем устройства рядом: ${working.join(', ')}'
+                  : 'Рядом устройств Verse: $nearbyCount',
+            ),
+          ),
+        if (core.net case final net?)
+          ListTile(
+            dense: true,
+            leading: Icon(net.online ? Icons.public : Icons.public_off, color: scheme.primary),
+            title: Text(
+              !net.online
+                  ? 'Интернет: подключаемся…'
+                  : net.reachable
+                  ? 'Интернет: в сети'
+                  : 'Интернет: в сети, ищем ретранслятор…',
+            ),
           ),
         if (core.vpnHint)
           MaterialBanner(
@@ -113,9 +133,7 @@ class _BluetoothBanner extends StatelessWidget {
           MaterialBanner(
             leading: const Icon(Icons.portable_wifi_off),
             content: Text('${e.key}: ${e.value}'),
-            actions: [
-              TextButton(onPressed: core.startTransports, child: const Text('Повторить')),
-            ],
+            actions: [TextButton(onPressed: core.startTransports, child: const Text('Повторить'))],
           ),
       ],
     );
@@ -148,7 +166,9 @@ class _ContactTile extends StatelessWidget {
       subtitle: Text(online ? 'рядом' : 'не рядом'),
       onTap: () => Navigator.push(
         context,
-        MaterialPageRoute(builder: (_) => ChatScreen(core: core, contact: contact)),
+        MaterialPageRoute(
+          builder: (_) => ChatScreen(core: core, contact: contact),
+        ),
       ),
     );
   }

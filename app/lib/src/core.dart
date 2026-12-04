@@ -36,6 +36,15 @@ class VerseCore extends ChangeNotifier {
   bool vpnHint = false;
   DateTime? _aloneSince;
 
+  /// Internet (libp2p) state; null until it is started.
+  NetState? net;
+  Timer? _netPoll;
+  bool _useInternet = false;
+  String _netAddrs = '';
+
+  /// Link ids from here up are internet links (see verse-ffi).
+  static const netFirstLink = 1 << 40;
+
   /// Per transport: null when it works, otherwise what is wrong.
   final Map<String, String?> transportStatus = {};
 
@@ -47,6 +56,12 @@ class VerseCore extends ChangeNotifier {
 
   Set<String> get nearby => _linkPeers.values.toSet();
 
+  /// Contacts reachable over Bluetooth or Wi‑Fi (not the internet).
+  Set<String> get nearbyLocal => {
+    for (final e in _linkPeers.entries)
+      if (e.key < netFirstLink) e.value,
+  };
+
   static const _keyName = 'verse_db_key_v1';
 
   /// Opens the database, creating its key in the OS keystore on first run.
@@ -55,21 +70,24 @@ class VerseCore extends ChangeNotifier {
     var key = await storage.read(key: _keyName);
     if (key == null) {
       final rnd = Random.secure();
-      key = List.generate(32, (_) => rnd.nextInt(256))
-          .map((b) => b.toRadixString(16).padLeft(2, '0'))
-          .join();
+      key = List.generate(
+        32,
+        (_) => rnd.nextInt(256),
+      ).map((b) => b.toRadixString(16).padLeft(2, '0')).join();
       await storage.write(key: _keyName, value: key);
     }
     final dir = await getApplicationSupportDirectory();
     final ffi = VerseFfi.open('${dir.path}/verse.db', key);
     final phone = Platform.isAndroid || Platform.isIOS;
     final core = VerseCore._(ffi, [if (phone) Ble(), Lan()]);
+    core._useInternet = true;
     core._ticker = Timer.periodic(const Duration(seconds: 5), (_) => core._onTick());
     return core;
   }
 
   Future<void> _onTick() async {
     _call({'op': 'tick'});
+    if (net != null) unawaited(_checkNetAddrs());
     if (_linkPeers.isNotEmpty) {
       _aloneSince = null;
       if (vpnHint) {
@@ -151,6 +169,7 @@ class VerseCore extends ChangeNotifier {
         _subs.add(t.events.listen((e) => _onLink(t, e)));
       }
     }
+    if (_useInternet && net == null) unawaited(startInternet());
     for (final t in _transports) {
       if (transportStatus.containsKey(t.name) && transportStatus[t.name] == null) continue;
       try {
@@ -161,6 +180,52 @@ class VerseCore extends ChangeNotifier {
       }
       notifyListeners();
     }
+  }
+
+  // ---- internet ----------------------------------------------------------
+
+  /// Addresses to listen on. Phones cannot watch network interfaces from
+  /// Rust, so we pass concrete addresses; desktops listen everywhere.
+  static Future<List<String>> _listenAddrs() async {
+    if (!(Platform.isAndroid || Platform.isIOS)) return [];
+    final out = <String>[];
+    try {
+      for (final i in await NetworkInterface.list()) {
+        for (final a in i.addresses) {
+          if (a.isLoopback || a.isLinkLocal) continue;
+          final proto = a.type == InternetAddressType.IPv6 ? 'ip6' : 'ip4';
+          out.add('/$proto/${a.address}/tcp/0');
+          out.add('/$proto/${a.address}/udp/0/quic-v1');
+        }
+      }
+    } on SocketException {
+      // No network right now; relays still work once it is back.
+    }
+    return out;
+  }
+
+  /// Join the internet: find contacts through the DHT, no server needed.
+  Future<void> startInternet() async {
+    final addrs = await _listenAddrs();
+    _netAddrs = addrs.join(',');
+    try {
+      _call({'op': 'net_start', 'listen': addrs});
+      net = const NetState();
+      transportStatus.remove('Интернет');
+      _netPoll ??= Timer.periodic(const Duration(milliseconds: 300), (_) => _call({'op': 'poll'}));
+    } on VerseException catch (e) {
+      transportStatus['Интернет'] = e.message;
+    }
+    notifyListeners();
+  }
+
+  /// The phone moved to another network: listen on the new addresses.
+  Future<void> _checkNetAddrs() async {
+    final addrs = (await _listenAddrs()).join(',');
+    if (addrs == _netAddrs) return;
+    _call({'op': 'net_stop'});
+    net = null;
+    await startInternet();
   }
 
   void _onLink(Transport t, LinkEvent e) {
@@ -200,12 +265,20 @@ class VerseCore extends ChangeNotifier {
         notifyListeners();
       case 'status':
         _statuses.add((e['id'] as int, MessageStatus.parse(e['status'] as String)));
+      case 'net':
+        net = NetState(
+          connected: e['connected'] as int,
+          relays: e['relays'] as int,
+          reachable: e['reachable'] as bool,
+        );
+        notifyListeners();
     }
   }
 
   @override
   void dispose() {
     _ticker?.cancel();
+    _netPoll?.cancel();
     for (final s in _subs) {
       s.cancel();
     }
@@ -222,4 +295,20 @@ class VerseException implements Exception {
   final String message;
   @override
   String toString() => message;
+}
+
+/// What the internet connection looks like.
+class NetState {
+  const NetState({this.connected = 0, this.relays = 0, this.reachable = false});
+
+  /// Nodes of the DHT we are connected to.
+  final int connected;
+
+  /// Relays that forward connections to us.
+  final int relays;
+
+  /// Others can reach us (directly or through a relay).
+  final bool reachable;
+
+  bool get online => connected > 0;
 }

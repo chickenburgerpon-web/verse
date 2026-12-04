@@ -23,7 +23,8 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use verse_core::{safety_number, PublicIdentity};
+use verse_core::{safety_number, PublicIdentity, MAILBOX_PERIOD_MS};
+use verse_net::{Net, NetEvent};
 use verse_node::{Event, Node, NodeError};
 use verse_store::{Contact, Message, MessageStatus, StoreKey};
 
@@ -111,11 +112,29 @@ enum Request {
     },
     Tick,
     Poll,
+    /// Go online: join the DHT and look for contacts over the internet.
+    NetStart {
+        #[serde(default)]
+        listen: Vec<String>,
+        #[serde(default)]
+        bootstrap: Vec<String>,
+        /// Treat local addresses as reachable (tests, one-room setups).
+        #[serde(default)]
+        local: bool,
+    },
+    NetStop,
 }
+
+/// Link ids of internet links start here (Bluetooth and Wi‑Fi use lower ones).
+pub const NET_FIRST_LINK: u64 = 1 << 40;
+/// Largest piece the node writes to an internet link.
+const NET_MTU: usize = 60_000;
 
 /// The node plus JSON glue. Usable from Rust directly (tests, desktop).
 pub struct Api {
     node: Node,
+    net: Option<Net>,
+    net_events: Vec<Value>,
 }
 
 impl Api {
@@ -126,27 +145,87 @@ impl Api {
             .map_err(|_| "key must be 32 bytes".to_string())?;
         let node =
             Node::open(path, &StoreKey::from_bytes(key), now_ms()).map_err(|e| e.to_string())?;
-        Ok(Api { node })
+        Ok(Api {
+            node,
+            net: None,
+            net_events: Vec::new(),
+        })
     }
 
     /// Handle one JSON request and return the JSON reply.
     pub fn call(&mut self, request: &str) -> String {
+        let now = now_ms();
+        self.pump_net(now);
         let result = serde_json::from_str::<Request>(request)
             .map_err(|e| format!("bad request: {e}"))
-            .and_then(|r| self.handle(r, now_ms()).map_err(|e| e.to_string()));
+            .and_then(|r| self.handle(r, now).map_err(|e| e.to_string()));
         let mut reply = match result {
             Ok(v) => json!({ "ok": v }),
             Err(e) => json!({ "error": e }),
         };
-        let outputs: Vec<Value> = std::iter::from_fn(|| self.node.poll_output())
-            .map(|o| json!({ "link": o.link, "data": B64.encode(&o.data) }))
-            .collect();
-        let events: Vec<Value> = std::iter::from_fn(|| self.node.poll_event())
+        let mut outputs = Vec::new();
+        while let Some(o) = self.node.poll_output() {
+            match &self.net {
+                Some(net) if o.link >= NET_FIRST_LINK => net.send(o.link, o.data),
+                _ => outputs.push(json!({ "link": o.link, "data": B64.encode(&o.data) })),
+            }
+        }
+        let mut events: Vec<Value> = std::iter::from_fn(|| self.node.poll_event())
             .map(|e| event_json(&e))
             .collect();
+        events.append(&mut self.net_events);
         reply["outputs"] = Value::Array(outputs);
         reply["events"] = Value::Array(events);
         reply.to_string()
+    }
+
+    /// Feed what arrived from the internet into the node.
+    fn pump_net(&mut self, now: i64) {
+        let Some(net) = &self.net else { return };
+        while let Some(ev) = net.try_recv() {
+            match ev {
+                NetEvent::LinkUp { link, initiator } => {
+                    let _ = self.node.link_up(link, NET_MTU, initiator);
+                }
+                NetEvent::LinkData { link, data } => {
+                    if self.node.link_data(link, &data, now).is_err() {
+                        net.close(link);
+                    }
+                }
+                NetEvent::LinkDown { link } => self.node.link_down(link),
+                NetEvent::Status(s) => self.net_events.push(json!({
+                    "type": "net",
+                    "connected": s.connected,
+                    "relays": s.relays,
+                    "reachable": s.reachable,
+                })),
+            }
+        }
+    }
+
+    /// Tell the network which mailboxes to announce and look up.
+    fn update_net(&self, now: i64) -> Result<(), ApiError> {
+        let Some(net) = &self.net else { return Ok(()) };
+        let today = (now.max(0) / MAILBOX_PERIOD_MS) as u64;
+        let me = self.node.identity();
+        // Yesterday and tomorrow too, in case clocks disagree around midnight.
+        net.announce(
+            [today.saturating_sub(1), today, today + 1]
+                .iter()
+                .map(|d| me.mailbox(*d))
+                .collect(),
+        );
+        let connected = self.node.connected_peers();
+        let wants = self
+            .node
+            .store()
+            .contacts()?
+            .into_iter()
+            .filter(|c| !connected.contains(&c.identity))
+            .map(|c| c.identity.mailbox(today))
+            .collect();
+        net.want(wants);
+        Ok(())
     }
 
     fn contact_json(&self, c: &Contact) -> Value {
@@ -222,9 +301,46 @@ impl Api {
             }
             Request::Tick => {
                 self.node.tick(now)?;
+                self.update_net(now)?;
                 Value::Null
             }
             Request::Poll => Value::Null,
+            Request::NetStart {
+                listen,
+                bootstrap,
+                local,
+            } => {
+                if self.net.is_none() {
+                    let parse = |v: Vec<String>| {
+                        v.iter()
+                            .map(|a| a.parse().map_err(|_| ApiError(format!("bad address {a}"))))
+                            .collect::<Result<Vec<_>, _>>()
+                    };
+                    let net = Net::start(verse_net::Config {
+                        listen: parse(listen)?,
+                        bootstrap: parse(bootstrap)?,
+                        first_link: NET_FIRST_LINK,
+                        dht_server: local,
+                        trust_local: local,
+                        ..Default::default()
+                    })
+                    .map_err(|e| ApiError(e.to_string()))?;
+                    self.net = Some(net);
+                    self.update_net(now)?;
+                }
+                Value::Null
+            }
+            Request::NetStop => {
+                if let Some(net) = self.net.take() {
+                    drop(net);
+                    for link in self.node.link_ids() {
+                        if link >= NET_FIRST_LINK {
+                            self.node.link_down(link);
+                        }
+                    }
+                }
+                Value::Null
+            }
         })
     }
 }
@@ -386,6 +502,77 @@ mod tests {
             }
         }
         events
+    }
+
+    #[test]
+    fn chat_over_the_internet() {
+        // A local stand-in for the public DHT. Its bootstrap entry is an
+        // unreachable peer, which keeps it off the real network.
+        let hub = Net::start(verse_net::Config {
+            listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+            bootstrap: vec![
+                "/ip4/127.0.0.1/tcp/9/p2p/12D3KooWD3eckifWpRn9wQpMG9R9hX3sD158z7EqHWmweQAJU5SA"
+                    .parse()
+                    .unwrap(),
+            ],
+            dht_server: true,
+            relay_server: true,
+            trust_local: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let hub_addr = loop {
+            if let Some(a) = hub.listen_addrs().pop() {
+                break format!("{a}/p2p/{}", hub.peer_id().unwrap());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = "22".repeat(32);
+        let mut a = Api::open(&dir.path().join("a.db"), &key).unwrap();
+        let mut b = Api::open(&dir.path().join("b.db"), &key).unwrap();
+        let ma = call(&mut a, json!({"op": "me"}))["ok"].clone();
+        let mb = call(&mut b, json!({"op": "me"}))["ok"].clone();
+        call(&mut a, json!({"op": "add_contact", "card": mb["card"]}));
+        call(&mut b, json!({"op": "add_contact", "card": ma["card"]}));
+        for api in [&mut a, &mut b] {
+            let r = call(
+                api,
+                json!({"op": "net_start", "listen": ["/ip4/127.0.0.1/tcp/0"],
+                       "bootstrap": [hub_addr], "local": true}),
+            );
+            assert!(r["error"].is_null(), "{r}");
+        }
+        let sent = call(
+            &mut a,
+            json!({"op": "send_text", "peer": mb["id"], "text": "из Ставрополя"}),
+        );
+        let msg_id = sent["ok"].clone();
+
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        let (mut got, mut delivered) = (false, false);
+        while !(got && delivered) {
+            assert!(std::time::Instant::now() < end, "no delivery over the net");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            for (api, mine) in [(&mut a, false), (&mut b, true)] {
+                let r = call(api, json!({"op": "tick"}));
+                assert!(r["outputs"].as_array().unwrap().is_empty());
+                for e in r["events"].as_array().unwrap() {
+                    if mine && e["type"] == "message" {
+                        assert_eq!(e["message"]["text"], "из Ставрополя");
+                        got = true;
+                    }
+                    if !mine
+                        && e["type"] == "status"
+                        && e["id"] == msg_id
+                        && e["status"] == "delivered"
+                    {
+                        delivered = true;
+                    }
+                }
+            }
+        }
     }
 
     #[test]

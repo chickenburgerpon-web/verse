@@ -154,6 +154,16 @@ impl Node {
         self.me.public()
     }
 
+    /// Peers with an open, authenticated link right now.
+    pub fn connected_peers(&self) -> Vec<PublicIdentity> {
+        self.open_peers()
+    }
+
+    /// Ids of all links the node knows.
+    pub fn link_ids(&self) -> Vec<LinkId> {
+        self.links.keys().copied().collect()
+    }
+
     pub fn store(&self) -> &Store {
         &self.store
     }
