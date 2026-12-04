@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use verse_core::{Identity, Packet, PrekeyBundle, PublicIdentity, Ratchet, Seed, SignedPrekey};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -84,6 +84,8 @@ pub struct Message {
     pub body: Vec<u8>,
     pub at: i64,
     pub status: MessageStatus,
+    /// Id of the packet that carried this message, if it went over the network.
+    pub packet_id: Option<[u8; 16]>,
 }
 
 fn identity_bytes(p: &PublicIdentity) -> Vec<u8> {
@@ -175,6 +177,16 @@ impl Store {
                  COMMIT;",
             )?;
         }
+        if version < 2 {
+            // Link each message to the packet that carries it, for receipts.
+            self.conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE messages ADD COLUMN packet_id BLOB;
+                 CREATE UNIQUE INDEX messages_by_packet ON messages(packet_id);
+                 PRAGMA user_version = 2;
+                 COMMIT;",
+            )?;
+        }
         Ok(())
     }
 
@@ -219,6 +231,26 @@ impl Store {
             params![seed.as_bytes().as_slice()],
         )?;
         Ok(Identity::from_seed(seed.clone()))
+    }
+
+    /// The name shown in our own contact card.
+    pub fn profile_name(&self) -> Result<Option<String>> {
+        let v: Option<Vec<u8>> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'name'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        v.map(|b| String::from_utf8(b).map_err(|_| StoreError::Corrupt))
+            .transpose()
+    }
+
+    pub fn set_profile_name(&self, name: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('name', ?1)",
+            [name.as_bytes()],
+        )?;
+        Ok(())
     }
 
     // ---- prekeys --------------------------------------------------------
@@ -348,6 +380,22 @@ impl Store {
         }
     }
 
+    /// All sessions, most recently used first. Used to find which contact an
+    /// incoming message belongs to (headers do not name the sender).
+    pub fn sessions(&self) -> Result<Vec<Ratchet>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT state FROM sessions ORDER BY updated_at DESC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|r| {
+            let mut s = r?;
+            let out = Ratchet::from_bytes(&s);
+            s.zeroize();
+            Ok(out?)
+        })
+        .collect()
+    }
+
     // ---- message history -----------------------------------------------
 
     pub fn add_message(
@@ -357,12 +405,30 @@ impl Store {
         body: &[u8],
         at: i64,
         status: MessageStatus,
+        packet_id: Option<&[u8; 16]>,
     ) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO messages (peer, outgoing, body, at, status) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![identity_bytes(peer), outgoing, body, at, status as i64],
+            "INSERT INTO messages (peer, outgoing, body, at, status, packet_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                identity_bytes(peer),
+                outgoing,
+                body,
+                at,
+                status as i64,
+                packet_id.map(|p| p.as_slice())
+            ],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// The message carried by packet `packet_id`, if we have one.
+    pub fn message_by_packet(&self, packet_id: &[u8; 16]) -> Result<Option<Message>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE packet_id = ?1"
+        ))?;
+        let mut rows = stmt.query_map([packet_id.as_slice()], raw_message)?;
+        rows.next().transpose()?.map(message_from_raw).transpose()
     }
 
     pub fn set_message_status(&self, id: i64, status: MessageStatus) -> Result<()> {
@@ -381,35 +447,17 @@ impl Store {
         before_id: Option<i64>,
         limit: u32,
     ) -> Result<Vec<Message>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, peer, outgoing, body, at, status FROM messages \
-             WHERE peer = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
-        )?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages \
+             WHERE peer = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3"
+        ))?;
         let rows = stmt.query_map(
             params![identity_bytes(peer), before_id.unwrap_or(i64::MAX), limit],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, bool>(2)?,
-                    r.get::<_, Vec<u8>>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                ))
-            },
+            raw_message,
         )?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, peer, outgoing, body, at, status) = row?;
-            out.push(Message {
-                id,
-                peer: identity_from(&peer)?,
-                outgoing,
-                body,
-                at,
-                status: MessageStatus::from_i64(status)?,
-            });
-        }
+        let mut out = rows
+            .map(|r| message_from_raw(r?))
+            .collect::<Result<Vec<_>>>()?;
         out.reverse();
         Ok(out)
     }
@@ -471,6 +519,38 @@ impl Store {
     }
 }
 
+const MESSAGE_COLUMNS: &str = "id, peer, outgoing, body, at, status, packet_id";
+
+type RawMessage = (i64, Vec<u8>, bool, Vec<u8>, i64, i64, Option<Vec<u8>>);
+
+fn raw_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawMessage> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+    ))
+}
+
+fn message_from_raw(
+    (id, peer, outgoing, body, at, status, packet_id): RawMessage,
+) -> Result<Message> {
+    Ok(Message {
+        id,
+        peer: identity_from(&peer)?,
+        outgoing,
+        body,
+        at,
+        status: MessageStatus::from_i64(status)?,
+        packet_id: packet_id
+            .map(|p| p.as_slice().try_into().map_err(|_| StoreError::Corrupt))
+            .transpose()?,
+    })
+}
+
 type RawContact = (Vec<u8>, String, Option<Vec<u8>>, i64);
 
 fn row_raw_contact(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawContact> {
@@ -508,7 +588,7 @@ mod tests {
         let me = {
             let s = Store::open(&path, &key(1)).unwrap();
             let me = s.identity().unwrap().public();
-            s.add_message(&me, true, b"VERY-SECRET-TEXT", 1, MessageStatus::Sent)
+            s.add_message(&me, true, b"VERY-SECRET-TEXT", 1, MessageStatus::Sent, None)
                 .unwrap();
             me
         };
@@ -549,6 +629,9 @@ mod tests {
     #[test]
     fn identity_is_stable_and_restorable() {
         let s = mem();
+        assert_eq!(s.profile_name().unwrap(), None);
+        s.set_profile_name("Миша").unwrap();
+        assert_eq!(s.profile_name().unwrap().as_deref(), Some("Миша"));
         let a = s.identity().unwrap();
         assert_eq!(s.identity().unwrap().public(), a.public());
         let seed = Seed::from_bytes([5; 32]);
@@ -618,11 +701,15 @@ mod tests {
                 format!("m{i}").as_bytes(),
                 i,
                 MessageStatus::Received,
+                None,
             )
             .unwrap();
         }
-        s.add_message(&other, true, b"x", 0, MessageStatus::Queued)
+        s.add_message(&other, true, b"x", 0, MessageStatus::Queued, Some(&[4; 16]))
             .unwrap();
+        let m = s.message_by_packet(&[4; 16]).unwrap().unwrap();
+        assert_eq!((m.peer, m.packet_id), (other, Some([4; 16])));
+        assert!(s.message_by_packet(&[5; 16]).unwrap().is_none());
         let page = s.messages(&peer, None, 3).unwrap();
         assert_eq!(
             page.iter().map(|m| m.body.clone()).collect::<Vec<_>>(),

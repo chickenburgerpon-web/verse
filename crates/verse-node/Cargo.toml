@@ -1,0 +1,18 @@
+[package]
+name = "verse-node"
+version = "0.1.0"
+description = "Verse node: transport-independent messaging engine"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+postcard = { version = "1", features = ["alloc"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+verse-core = { version = "0.1.0", path = "../verse-core" }
+verse-store = { version = "0.1.0", path = "../verse-store" }
+
+[dev-dependencies]
+tempfile = "3.27.0"

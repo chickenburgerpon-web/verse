@@ -3,12 +3,16 @@
 //! Stage 1 covers identity keys, the shared packet format and encrypted
 //! Noise sessions. Transports (BLE, Wi-Fi, internet) plug in on top later.
 
+pub mod contact;
+pub mod frame;
 pub mod identity;
 pub mod packet;
 pub mod ratchet;
 pub mod session;
 
-pub use identity::{safety_number, Identity, PublicIdentity, Seed};
+pub use contact::ContactCard;
+pub use frame::{Fragmenter, Reassembler};
+pub use identity::{safety_number, Identity, PublicIdentity, Seed, MAILBOX_PERIOD_MS};
 pub use packet::{Kind, Packet};
 pub use ratchet::{Envelope, PrekeyBundle, Ratchet, SignedPrekey};
 pub use session::{Handshake, Session};
