@@ -256,3 +256,130 @@ fn bad_input_does_not_panic() {
         Err(NodeError::UnknownContact)
     ));
 }
+
+/// Several nodes and the links between them, by (node, link id) pairs.
+struct Mesh {
+    nodes: Vec<Node>,
+    /// (node a, link at a, node b, link at b)
+    links: Vec<(usize, LinkId, usize, LinkId)>,
+    next: LinkId,
+}
+
+impl Mesh {
+    fn new(n: usize) -> Self {
+        Mesh {
+            nodes: (0..n).map(|_| node()).collect(),
+            links: Vec::new(),
+            next: 100,
+        }
+    }
+
+    fn befriend(&mut self, a: usize, b: usize) {
+        let ca = self.nodes[a].my_card().unwrap();
+        let cb = self.nodes[b].my_card().unwrap();
+        self.nodes[a].add_contact(&cb, T0).unwrap();
+        self.nodes[b].add_contact(&ca, T0).unwrap();
+    }
+
+    fn connect(&mut self, a: usize, b: usize, now: i64) {
+        let (la, lb) = (self.next, self.next + 1);
+        self.next += 2;
+        self.links.push((a, la, b, lb));
+        self.nodes[b].link_up(lb, 512, false).unwrap();
+        self.nodes[a].link_up(la, 512, true).unwrap();
+        self.pump(now);
+    }
+
+    fn disconnect(&mut self, a: usize, b: usize) {
+        let mut keep = Vec::new();
+        for l in self.links.drain(..) {
+            if (l.0, l.2) == (a, b) || (l.0, l.2) == (b, a) {
+                self.nodes[l.0].link_down(l.1);
+                self.nodes[l.2].link_down(l.3);
+            } else {
+                keep.push(l);
+            }
+        }
+        self.links = keep;
+    }
+
+    fn pump(&mut self, now: i64) {
+        loop {
+            let mut moved = false;
+            for i in 0..self.nodes.len() {
+                while let Some(o) = self.nodes[i].poll_output() {
+                    moved = true;
+                    let route = self.links.iter().find_map(|&(a, la, b, lb)| {
+                        if a == i && la == o.link {
+                            Some((b, lb))
+                        } else if b == i && lb == o.link {
+                            Some((a, la))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((to, link)) = route {
+                        self.nodes[to].link_data(link, &o.data, now).unwrap();
+                    }
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+
+    fn status_of_last(&self, n: usize, peer: usize) -> MessageStatus {
+        let p = self.nodes[peer].identity();
+        let msgs = self.nodes[n].store().messages(&p, None, 10).unwrap();
+        msgs.iter().rev().find(|m| m.outgoing).unwrap().status
+    }
+}
+
+#[test]
+fn message_hops_through_a_stranger() {
+    // 0 — 1 — 2: 0 and 2 are friends, 1 is a stranger in the middle.
+    let mut m = Mesh::new(3);
+    m.befriend(0, 2);
+    m.connect(0, 1, T0);
+    m.connect(1, 2, T0);
+    let to = m.nodes[2].identity();
+    m.nodes[0].send_text(&to, "через соседа", T0).unwrap();
+    m.pump(T0);
+    assert_eq!(received(&mut m.nodes[2]), vec!["через соседа"]);
+    assert!(received(&mut m.nodes[1]).is_empty());
+    assert_eq!(m.status_of_last(0, 2), MessageStatus::Delivered);
+}
+
+#[test]
+fn message_is_carried_while_offline() {
+    // 0 meets 1, then 1 walks over to 2 (who 0 never meets).
+    let mut m = Mesh::new(3);
+    m.befriend(0, 2);
+    let to = m.nodes[2].identity();
+    m.nodes[0].send_text(&to, "передай", T0).unwrap();
+    m.connect(0, 1, T0);
+    assert_eq!(m.status_of_last(0, 2), MessageStatus::Sent);
+    m.disconnect(0, 1);
+    m.connect(1, 2, T0 + 1000);
+    assert_eq!(received(&mut m.nodes[2]), vec!["передай"]);
+    // The receipt rides back the same way.
+    m.disconnect(1, 2);
+    m.connect(1, 0, T0 + 2000);
+    assert_eq!(m.status_of_last(0, 2), MessageStatus::Delivered);
+}
+
+#[test]
+fn mesh_loop_delivers_once() {
+    // A ring 0-1-2-3-0: copies arrive by two paths but show once.
+    let mut m = Mesh::new(4);
+    m.befriend(0, 2);
+    m.connect(0, 1, T0);
+    m.connect(1, 2, T0);
+    m.connect(2, 3, T0);
+    m.connect(3, 0, T0);
+    let to = m.nodes[2].identity();
+    m.nodes[0].send_text(&to, "один раз", T0).unwrap();
+    m.pump(T0);
+    assert_eq!(received(&mut m.nodes[2]), vec!["один раз"]);
+}

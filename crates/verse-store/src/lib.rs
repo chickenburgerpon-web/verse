@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use verse_core::{Identity, Packet, PrekeyBundle, PublicIdentity, Ratchet, Seed, SignedPrekey};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -184,6 +184,15 @@ impl Store {
                  ALTER TABLE messages ADD COLUMN packet_id BLOB;
                  CREATE UNIQUE INDEX messages_by_packet ON messages(packet_id);
                  PRAGMA user_version = 2;
+                 COMMIT;",
+            )?;
+        }
+        if version < 3 {
+            // Packets we carry for other people (mesh relaying).
+            self.conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE packets ADD COLUMN relay INTEGER NOT NULL DEFAULT 0;
+                 PRAGMA user_version = 3;
                  COMMIT;",
             )?;
         }
@@ -482,12 +491,43 @@ impl Store {
     /// Queued packets that have not expired, optionally only for one recipient.
     pub fn queued_packets(&self, recipient: Option<&[u8; 16]>, now: i64) -> Result<Vec<Packet>> {
         let mut stmt = self.conn.prepare(
-            "SELECT data FROM packets WHERE expires_at > ?1 \
+            "SELECT data FROM packets WHERE expires_at > ?1 AND relay = 0 \
              AND (?2 IS NULL OR recipient = ?2) ORDER BY expires_at",
         )?;
         let rows = stmt.query_map(params![now, recipient.map(|r| r.as_slice())], |r| {
             r.get::<_, Vec<u8>>(0)
         })?;
+        rows.map(|r| Ok(Packet::decode(&r?)?)).collect()
+    }
+
+    /// Keep a packet addressed to someone else, to pass it on later. At most
+    /// `cap` such packets are kept; the oldest go first.
+    pub fn queue_relay(&self, packet: &Packet, expires_at: i64, cap: usize) -> Result<bool> {
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO packets (id, recipient, data, expires_at, relay) \
+             VALUES (?1, ?2, ?3, ?4, 1)",
+            params![
+                packet.id.as_slice(),
+                packet.recipient.as_ref().map(|r| r.as_slice()),
+                packet.encode()?,
+                expires_at
+            ],
+        )?;
+        self.conn.execute(
+            "DELETE FROM packets WHERE relay = 1 AND id NOT IN \
+             (SELECT id FROM packets WHERE relay = 1 ORDER BY expires_at DESC LIMIT ?1)",
+            [cap as i64],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Packets we carry for others, newest first.
+    pub fn relay_packets(&self, now: i64) -> Result<Vec<Packet>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT data FROM packets WHERE expires_at > ?1 AND relay = 1 \
+             ORDER BY expires_at DESC",
+        )?;
+        let rows = stmt.query_map([now], |r| r.get::<_, Vec<u8>>(0))?;
         rows.map(|r| Ok(Packet::decode(&r?)?)).collect()
     }
 

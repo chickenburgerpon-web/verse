@@ -33,6 +33,10 @@ pub const PACKET_TTL_MS: i64 = 7 * MAILBOX_PERIOD_MS;
 pub const MAILBOX_WINDOW_DAYS: u64 = 7;
 /// Resend unconfirmed packets to a connected contact this often.
 pub const RETRY_MS: i64 = 30_000;
+/// How long we carry a packet for someone else.
+pub const RELAY_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+/// Most packets we carry for others at once.
+pub const RELAY_CAP: usize = 500;
 /// Longest text message, in bytes of UTF-8.
 pub const MAX_TEXT: usize = 8 * 1024;
 
@@ -219,7 +223,12 @@ impl Node {
             Some(&packet.id),
         )?;
         self.store.queue_packet(&packet, now + PACKET_TTL_MS)?;
-        self.flush_to(to, now)?;
+        if self.open_peers().contains(to) {
+            self.flush_to(to, now)?;
+        } else if self.spread(&packet, None)? {
+            // No direct route: neighbours carry it on through the mesh.
+            self.mark_sent(&packet.id)?;
+        }
         Ok(id)
     }
 
@@ -330,7 +339,7 @@ impl Node {
             (LinkState::Open { session, .. }, FRAME_DATA) => {
                 let plain = session.decrypt(body)?;
                 let packet = Packet::decode(&plain)?;
-                self.on_packet(packet, now)
+                self.on_packet(packet, link, now)
             }
             _ => Err(verse_core::Error::Malformed.into()),
         }
@@ -353,8 +362,24 @@ impl Node {
             peer,
             is_contact,
         });
-        // A fresh link: resend everything waiting for this peer right away.
-        self.flush_now(&peer, now)
+        // A fresh link: resend everything waiting for this peer right away,
+        // then hand over what we carry for others (store-carry-forward).
+        self.flush_now(&peer, now)?;
+        self.hand_over(link, &peer, now)
+    }
+
+    /// Give a new neighbour our own undelivered packets for other people and
+    /// the packets we carry, so they can travel on through the mesh.
+    fn hand_over(&mut self, link: LinkId, peer: &PublicIdentity, now: i64) -> Result<()> {
+        let theirs = mailboxes(peer, now);
+        let mut packets = self.store.queued_packets(None, now)?;
+        packets.retain(|p| p.recipient.is_some_and(|r| !theirs.contains(&r)));
+        packets.extend(self.store.relay_packets(now)?);
+        for p in packets {
+            self.send_on_link(link, &p)?;
+            self.mark_sent(&p.id)?;
+        }
+        Ok(())
     }
 
     // ---- packets --------------------------------------------------------
@@ -363,7 +388,7 @@ impl Node {
         mailboxes(&self.me.public(), now)
     }
 
-    fn on_packet(&mut self, packet: Packet, now: i64) -> Result<()> {
+    fn on_packet(&mut self, mut packet: Packet, from: LinkId, now: i64) -> Result<()> {
         if packet.kind != Kind::Message {
             return Ok(());
         }
@@ -371,7 +396,14 @@ impl Node {
             return Ok(());
         };
         if !self.my_mailboxes(now).contains(&rcpt) {
-            // Not for us. Relaying for others comes with the mesh stage.
+            // Not for us: pass it on through the mesh, once.
+            if !self.store.mark_seen(&packet.id, now)? || packet.ttl <= 1 {
+                return Ok(());
+            }
+            packet.ttl -= 1;
+            self.store
+                .queue_relay(&packet, now + RELAY_TTL_MS, RELAY_CAP)?;
+            self.spread(&packet, Some(from))?;
             return Ok(());
         }
         if !self.store.mark_seen(&packet.id, now)? {
@@ -469,11 +501,9 @@ impl Node {
         let plain = postcard::to_allocvec(inner).map_err(|_| verse_core::Error::Malformed)?;
         let env = ratchet.encrypt(&plain)?;
         self.store.save_session(&ratchet, now)?;
-        Ok(Packet::new(
-            Kind::Message,
-            Some(to.mailbox(day_of(now))),
-            env.encode()?,
-        ))
+        let packet = Packet::new(Kind::Message, Some(to.mailbox(day_of(now))), env.encode()?);
+        self.store.mark_seen(&packet.id, now)?;
+        Ok(packet)
     }
 
     fn send_receipt(&mut self, to: &PublicIdentity, packet_id: [u8; 16], now: i64) -> Result<()> {
@@ -482,6 +512,7 @@ impl Node {
         // the sender repeating the message, and we answer the repeat.
         if !self.send_packet_to(to, &p)? {
             self.store.queue_packet(&p, now + PACKET_TTL_MS)?;
+            self.spread(&p, None)?;
         }
         Ok(())
     }
@@ -525,16 +556,37 @@ impl Node {
                 }
                 if self.send_packet_to(peer, &p)? {
                     self.last_sent.insert(p.id, now);
-                    if let Some(m) = self.store.message_by_packet(&p.id)? {
-                        if m.outgoing && m.status == MessageStatus::Queued {
-                            self.store.set_message_status(m.id, MessageStatus::Sent)?;
-                            self.events.push_back(Event::MessageStatus {
-                                id: m.id,
-                                status: MessageStatus::Sent,
-                            });
-                        }
-                    }
+                    self.mark_sent(&p.id)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Send a packet to every open link except `except`. Returns whether it
+    /// went anywhere.
+    fn spread(&mut self, packet: &Packet, except: Option<LinkId>) -> Result<bool> {
+        let links: Vec<LinkId> = self
+            .links
+            .iter()
+            .filter(|(id, l)| Some(**id) != except && matches!(l.state, LinkState::Open { .. }))
+            .map(|(id, _)| *id)
+            .collect();
+        for &link in &links {
+            self.send_on_link(link, packet)?;
+        }
+        Ok(!links.is_empty())
+    }
+
+    /// Our queued message left this device: show it as sent.
+    fn mark_sent(&mut self, packet_id: &[u8; 16]) -> Result<()> {
+        if let Some(m) = self.store.message_by_packet(packet_id)? {
+            if m.outgoing && m.status == MessageStatus::Queued {
+                self.store.set_message_status(m.id, MessageStatus::Sent)?;
+                self.events.push_back(Event::MessageStatus {
+                    id: m.id,
+                    status: MessageStatus::Sent,
+                });
             }
         }
         Ok(())
@@ -549,14 +601,21 @@ impl Node {
         let Some(link) = link else {
             return Ok(false);
         };
+        self.send_on_link(link, packet)?;
+        Ok(true)
+    }
+
+    fn send_on_link(&mut self, link: LinkId, packet: &Packet) -> Result<()> {
         let bytes = packet.encode()?;
-        let l = self.links.get_mut(&link).expect("found above");
-        let LinkState::Open { session, .. } = &mut l.state else {
-            unreachable!("filtered above")
+        let Some(Link {
+            state: LinkState::Open { session, .. },
+            ..
+        }) = self.links.get_mut(&link)
+        else {
+            return Ok(());
         };
         let ct = session.encrypt(&bytes)?;
-        self.send_frame(link, FRAME_DATA, &ct)?;
-        Ok(true)
+        self.send_frame(link, FRAME_DATA, &ct)
     }
 
     fn send_frame(&mut self, link: LinkId, kind: u8, body: &[u8]) -> Result<()> {
