@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../src/core.dart';
 import '../src/models.dart';
+import '../theme.dart';
 import 'add_contact.dart';
 import 'chat.dart';
 import 'my_code.dart';
@@ -28,7 +29,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final nearby = core.nearby;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Verse'),
+        title: const Wordmark(height: 26),
         actions: [
           IconButton(
             tooltip: 'Мой QR-код',
@@ -123,9 +124,16 @@ class _ContactTile extends StatelessWidget {
     return ListTile(
       leading: Badge(
         isLabelVisible: online,
-        backgroundColor: Colors.green,
+        backgroundColor: Theme.of(context).colorScheme.onSurface,
         smallSize: 12,
-        child: CircleAvatar(child: Text(contact.name.characters.first.toUpperCase())),
+        child: CircleAvatar(
+          backgroundColor: Theme.of(context).colorScheme.surfaceContainerHighest,
+          foregroundColor: Theme.of(context).colorScheme.onSurface,
+          child: Text(
+            contact.name.characters.first.toUpperCase(),
+            style: const TextStyle(fontWeight: FontWeight.w900),
+          ),
+        ),
       ),
       title: Text(contact.name),
       subtitle: Text(online ? 'рядом' : 'не рядом'),

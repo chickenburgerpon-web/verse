@@ -64,6 +64,14 @@ class VerseCore extends ChangeNotifier {
     return core;
   }
 
+  /// For tests: a core on an already opened database with given transports.
+  @visibleForTesting
+  static VerseCore withTransports(VerseFfi ffi, List<Transport> transports) {
+    final core = VerseCore._(ffi, transports);
+    core._ticker = Timer.periodic(const Duration(seconds: 5), (_) => core._call({'op': 'tick'}));
+    return core;
+  }
+
   // ---- requests ----------------------------------------------------------
 
   dynamic _call(Map<String, dynamic> req) {

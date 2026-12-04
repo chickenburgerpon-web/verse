@@ -127,7 +127,6 @@ class _ChatScreenState extends State<ChatScreen> {
                       textCapitalization: TextCapitalization.sentences,
                       decoration: InputDecoration(
                         hintText: online ? 'Сообщение' : 'Сообщение (уйдёт при встрече)',
-                        border: const OutlineInputBorder(),
                       ),
                     ),
                   ),
@@ -162,6 +161,7 @@ class _Bubble extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final fg = m.outgoing ? scheme.onPrimaryContainer : scheme.onSurface;
     final time =
         '${m.at.hour.toString().padLeft(2, '0')}:${m.at.minute.toString().padLeft(2, '0')}';
     final icon = switch (m.status) {
@@ -177,21 +177,35 @@ class _Bubble extends StatelessWidget {
         margin: const EdgeInsets.symmetric(vertical: 3),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         decoration: BoxDecoration(
-          color: m.outgoing ? scheme.primaryContainer : scheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(14),
+          // Our messages: silver gradient; theirs: plain dark grey.
+          gradient: m.outgoing
+              ? LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [scheme.primaryContainer, scheme.secondary],
+                )
+              : null,
+          color: m.outgoing ? null : scheme.surfaceContainerHighest,
+          borderRadius: BorderRadius.only(
+            topLeft: const Radius.circular(18),
+            topRight: const Radius.circular(18),
+            bottomLeft: Radius.circular(m.outgoing ? 18 : 4),
+            bottomRight: Radius.circular(m.outgoing ? 4 : 18),
+          ),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
-            Text(m.text),
+            Text(m.text, style: TextStyle(color: fg, fontSize: 16)),
             const SizedBox(height: 2),
             Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(time, style: Theme.of(context).textTheme.labelSmall),
+                Text(time,
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(color: fg.withValues(alpha: 0.6))),
                 if (icon != null) ...[
                   const SizedBox(width: 4),
-                  Icon(icon, size: 14),
+                  Icon(icon, size: 14, color: fg.withValues(alpha: 0.7)),
                 ],
               ],
             ),

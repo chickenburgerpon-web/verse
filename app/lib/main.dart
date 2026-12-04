@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'screens/home.dart';
 import 'screens/name.dart';
 import 'src/core.dart';
+import 'theme.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -23,12 +24,10 @@ class _VerseAppState extends State<VerseApp> {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Verse',
-      theme: ThemeData(colorSchemeSeed: const Color(0xFF3D5AFE), useMaterial3: true),
-      darkTheme: ThemeData(
-        colorSchemeSeed: const Color(0xFF3D5AFE),
-        brightness: Brightness.dark,
-        useMaterial3: true,
-      ),
+      debugShowCheckedModeBanner: false,
+      theme: VerseTheme.light(),
+      darkTheme: VerseTheme.dark(),
+      themeMode: ThemeMode.dark,
       home: FutureBuilder<VerseCore>(
         future: _core,
         builder: (context, snap) {
@@ -44,7 +43,7 @@ class _VerseAppState extends State<VerseApp> {
           }
           final core = snap.data;
           if (core == null) {
-            return const Scaffold(body: Center(child: CircularProgressIndicator()));
+            return const Scaffold(body: Center(child: Wordmark(height: 48)));
           }
           return ListenableBuilder(
             listenable: core,

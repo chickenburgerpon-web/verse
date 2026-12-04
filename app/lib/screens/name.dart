@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../src/core.dart';
+import '../theme.dart';
 
 /// First launch: pick the name contacts will see.
 class NameScreen extends StatefulWidget {
@@ -33,7 +34,7 @@ class _NameScreenState extends State<NameScreen> {
             mainAxisAlignment: MainAxisAlignment.center,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text('Verse', style: Theme.of(context).textTheme.displaySmall),
+              const Align(alignment: Alignment.centerLeft, child: Wordmark(height: 56)),
               const SizedBox(height: 8),
               const Text(
                 'Сообщения идут напрямую с телефона на телефон. '
