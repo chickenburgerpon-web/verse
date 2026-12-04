@@ -18,6 +18,9 @@ const KDF_SALT: &[u8] = b"verse/identity/v1";
 const INFO_SIGN: &[u8] = b"ed25519";
 const INFO_DH: &[u8] = b"x25519";
 const FINGERPRINT_DOMAIN: &[u8] = b"verse/fingerprint/v1";
+const MAILBOX_DOMAIN: &[u8] = b"verse/mailbox/v1";
+/// Milliseconds in one mailbox period.
+pub const MAILBOX_PERIOD_MS: i64 = 86_400_000;
 
 /// Secret master seed. Wiped from memory on drop.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -113,6 +116,20 @@ impl PublicIdentity {
         h.finalize().into()
     }
 
+    /// Recipient tag put in packet headers instead of the identity itself.
+    /// It changes every day (`day` = Unix time in days), so a passer-by who
+    /// does not already know this person cannot follow their mail around.
+    pub fn mailbox(&self, day: u64) -> [u8; 16] {
+        let mut h = Sha256::new();
+        h.update(MAILBOX_DOMAIN);
+        h.update(self.fingerprint());
+        h.update(day.to_be_bytes());
+        let d: [u8; 32] = h.finalize().into();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&d[..16]);
+        out
+    }
+
     /// Short id used in logs and lookups (first 16 bytes of the fingerprint).
     pub fn short_id(&self) -> [u8; 16] {
         let fp = self.fingerprint();
@@ -164,6 +181,14 @@ mod tests {
         let sig = id.sign(b"hello");
         assert!(id.public().verify(b"hello", &sig).is_ok());
         assert!(id.public().verify(b"hellO", &sig).is_err());
+    }
+
+    #[test]
+    fn mailbox_changes_daily() {
+        let p = Identity::generate().public();
+        assert_eq!(p.mailbox(5), p.mailbox(5));
+        assert_ne!(p.mailbox(5), p.mailbox(6));
+        assert_ne!(p.mailbox(5), Identity::generate().public().mailbox(5));
     }
 
     #[test]
