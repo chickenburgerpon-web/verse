@@ -1,7 +1,7 @@
 [package]
 name = "verse-core"
 version = "0.1.0"
-description = "Verse core: identity, packet format and Noise sessions"
+description = "Verse core: identity, packet format, Noise sessions and Double Ratchet"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -17,3 +17,5 @@ serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["alloc"] }
 thiserror = "2"
 zeroize = { version = "1", features = ["derive"] }
+chacha20poly1305 = "0.10"
+hmac = "0.12"

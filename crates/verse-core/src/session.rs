@@ -22,19 +22,8 @@ const TAG_LEN: usize = 16;
 #[derive(Serialize, Deserialize)]
 struct IdentityProof {
     sign: [u8; 32],
-    #[serde(with = "sig_bytes")]
+    #[serde(with = "crate::sig_bytes")]
     sig: [u8; 64],
-}
-
-mod sig_bytes {
-    use serde::{de::Error, Deserialize, Deserializer, Serializer};
-    pub fn serialize<S: Serializer>(v: &[u8; 64], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_bytes(v)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 64], D::Error> {
-        let v: &[u8] = Deserialize::deserialize(d)?;
-        v.try_into().map_err(|_| D::Error::custom("signature must be 64 bytes"))
-    }
 }
 
 fn binding_message(dh: &[u8; 32]) -> Vec<u8> {
@@ -53,7 +42,10 @@ fn proof_for(identity: &Identity) -> Result<Vec<u8>, Error> {
 fn check_proof(payload: &[u8], remote_dh: &[u8]) -> Result<PublicIdentity, Error> {
     let proof: IdentityProof = postcard::from_bytes(payload).map_err(|_| Error::Malformed)?;
     let dh: [u8; 32] = remote_dh.try_into().map_err(|_| Error::BadKey)?;
-    let peer = PublicIdentity { sign: proof.sign, dh };
+    let peer = PublicIdentity {
+        sign: proof.sign,
+        dh,
+    };
     peer.verify(&binding_message(&dh), &proof.sig)?;
     Ok(peer)
 }
