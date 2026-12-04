@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
@@ -7,18 +8,22 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'ble.dart';
+import 'lan.dart';
 import 'models.dart';
+import 'transport.dart';
 import 'verse_ffi.dart';
 
 /// The app's single connection to the Rust core. It forwards bytes between
 /// the core and the Bluetooth module and turns core events into streams and
 /// notifications the UI can listen to.
 class VerseCore extends ChangeNotifier {
-  VerseCore._(this._ffi, this._ble);
+  VerseCore._(this._ffi, this._transports);
 
   final VerseFfi _ffi;
-  final Ble _ble;
-  StreamSubscription<BleEvent>? _bleSub;
+  final List<Transport> _transports;
+  final List<StreamSubscription<LinkEvent>> _subs = [];
+  final Map<int, Transport> _linkTransport = {};
+  bool _started = false;
   Timer? _ticker;
 
   final _messages = StreamController<ChatMessage>.broadcast();
@@ -26,8 +31,9 @@ class VerseCore extends ChangeNotifier {
 
   /// Peers connected right now, by link id.
   final Map<int, String> _linkPeers = {};
-  String? bleProblem;
-  bool bleRunning = false;
+
+  /// Per transport: null when it works, otherwise what is wrong.
+  final Map<String, String?> transportStatus = {};
 
   /// Incoming messages.
   Stream<ChatMessage> get messages => _messages.stream;
@@ -52,7 +58,8 @@ class VerseCore extends ChangeNotifier {
     }
     final dir = await getApplicationSupportDirectory();
     final ffi = VerseFfi.open('${dir.path}/verse.db', key);
-    final core = VerseCore._(ffi, Ble());
+    final phone = Platform.isAndroid || Platform.isIOS;
+    final core = VerseCore._(ffi, [if (phone) Ble(), Lan()]);
     core._ticker = Timer.periodic(const Duration(seconds: 5), (_) => core._call({'op': 'tick'}));
     return core;
   }
@@ -62,7 +69,8 @@ class VerseCore extends ChangeNotifier {
   dynamic _call(Map<String, dynamic> req) {
     final reply = jsonDecode(_ffi.call(jsonEncode(req))) as Map<String, dynamic>;
     for (final o in (reply['outputs'] as List)) {
-      _ble.send(o['link'] as int, base64Decode(o['data'] as String));
+      final link = o['link'] as int;
+      _linkTransport[link]?.send(link, base64Decode(o['data'] as String));
     }
     for (final e in (reply['events'] as List)) {
       _onEvent(e as Map<String, dynamic>);
@@ -102,41 +110,49 @@ class VerseCore extends ChangeNotifier {
   int sendText(String peer, String text) =>
       _call({'op': 'send_text', 'peer': peer, 'text': text}) as int;
 
-  // ---- Bluetooth ---------------------------------------------------------
+  // ---- transports ------------------------------------------------------
 
-  Future<void> startBluetooth() async {
-    _bleSub ??= _ble.events.listen(_onBle);
-    try {
-      await _ble.start();
-      bleRunning = true;
-      bleProblem = null;
-    } catch (e) {
-      bleRunning = false;
-      bleProblem = e is BleException ? e.message : e.toString();
+  /// Starts every transport (again, for those that failed before).
+  Future<void> startTransports() async {
+    if (!_started) {
+      _started = true;
+      for (final t in _transports) {
+        _subs.add(t.events.listen((e) => _onLink(t, e)));
+      }
     }
-    notifyListeners();
+    for (final t in _transports) {
+      if (transportStatus.containsKey(t.name) && transportStatus[t.name] == null) continue;
+      try {
+        await t.start();
+        transportStatus[t.name] = null;
+      } catch (e) {
+        transportStatus[t.name] = e.toString();
+      }
+      notifyListeners();
+    }
   }
 
-  void _onBle(BleEvent e) {
+  void _onLink(Transport t, LinkEvent e) {
     try {
       switch (e) {
-        case BleLinkUp(:final link, :final mtu, :final initiator):
+        case LinkUp(:final link, :final mtu, :final initiator):
+          _linkTransport[link] = t;
           _call({'op': 'link_up', 'link': link, 'mtu': mtu, 'initiator': initiator});
-        case BleLinkMtu(:final link, :final mtu):
+        case LinkMtu(:final link, :final mtu):
           _call({'op': 'link_mtu', 'link': link, 'mtu': mtu});
-        case BleLinkDown(:final link):
+        case LinkDown(:final link):
           _call({'op': 'link_down', 'link': link});
-        case BleData(:final link, :final data):
+          _linkTransport.remove(link);
+        case LinkData(:final link, :final data):
           _call({'op': 'link_data', 'link': link, 'data': base64Encode(data)});
-        case BleState(:final on, :final reason):
-          bleRunning = on;
-          bleProblem = reason;
+        case TransportState(:final on, :final reason):
+          transportStatus[t.name] = on ? null : (reason ?? 'выключено');
           notifyListeners();
       }
     } on VerseException catch (err) {
       // A broken or hostile neighbour: drop that link, keep the others.
       debugPrint('link error: ${err.message}');
-      if (e case BleData(:final link)) _ble.disconnect(link);
+      if (e case LinkData(:final link)) t.disconnect(link);
     }
   }
 
@@ -159,8 +175,12 @@ class VerseCore extends ChangeNotifier {
   @override
   void dispose() {
     _ticker?.cancel();
-    _bleSub?.cancel();
-    _ble.stop();
+    for (final s in _subs) {
+      s.cancel();
+    }
+    for (final t in _transports) {
+      t.stop();
+    }
     _ffi.close();
     super.dispose();
   }

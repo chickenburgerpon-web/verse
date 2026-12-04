@@ -17,7 +17,6 @@ dependencies:
   native_toolchain_rust: ^1.1.2
   path_provider: ^2.1.6
   qr_flutter: ^4.1.0
-
 dev_dependencies:
   flutter_test:
     sdk: flutter

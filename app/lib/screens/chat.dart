@@ -89,7 +89,7 @@ class _ChatScreenState extends State<ChatScreen> {
               children: [
                 Text(widget.contact.name),
                 Text(
-                  on ? 'рядом, по Bluetooth' : 'не в зоне, сообщения дождутся встречи',
+                  on ? 'рядом' : 'не рядом, сообщения дождутся встречи',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
               ],

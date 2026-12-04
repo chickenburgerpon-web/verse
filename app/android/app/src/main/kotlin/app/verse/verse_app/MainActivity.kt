@@ -1,7 +1,9 @@
 package app.verse.verse_app
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -12,6 +14,7 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     private lateinit var ble: BleTransport
     private var pendingStart: MethodChannel.Result? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     private val blePermissions: Array<String>
         get() = if (Build.VERSION.SDK_INT >= 31) {
@@ -31,6 +34,27 @@ class MainActivity : FlutterActivity() {
         EventChannel(messenger, "verse/ble/events").setStreamHandler(ble)
         MethodChannel(messenger, "verse/ble").setMethodCallHandler { call, result ->
             if (call.method == "start") startWithPermissions(call, result) else ble.onMethodCall(call, result)
+        }
+        // Wi-Fi: Android drops broadcast packets unless we hold this lock.
+        MethodChannel(messenger, "verse/lan").setMethodCallHandler { call, result ->
+            when (call.method) {
+                "acquire" -> {
+                    if (multicastLock == null) {
+                        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                        multicastLock = wifi.createMulticastLock("verse-lan").apply {
+                            setReferenceCounted(false)
+                            acquire()
+                        }
+                    }
+                    result.success(null)
+                }
+                "release" -> {
+                    multicastLock?.release()
+                    multicastLock = null
+                    result.success(null)
+                }
+                else -> result.notImplemented()
+            }
         }
     }
 

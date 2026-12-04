@@ -18,7 +18,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
-    widget.core.startBluetooth();
+    widget.core.startTransports();
   }
 
   @override
@@ -86,20 +86,27 @@ class _BluetoothBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    if (core.bleRunning) {
-      return ListTile(
-        dense: true,
-        leading: Icon(Icons.bluetooth_connected, color: scheme.primary),
-        title: Text(nearbyCount == 0
-            ? 'Bluetooth включён, ищем устройства рядом'
-            : 'Рядом устройств Verse: $nearbyCount'),
-      );
-    }
-    return MaterialBanner(
-      leading: const Icon(Icons.bluetooth_disabled),
-      content: Text(core.bleProblem ?? 'Bluetooth выключен'),
-      actions: [
-        TextButton(onPressed: core.startBluetooth, child: const Text('Повторить')),
+    final status = core.transportStatus;
+    final working = [for (final e in status.entries) if (e.value == null) e.key];
+    final broken = {for (final e in status.entries) if (e.value != null) e.key: e.value!};
+    return Column(
+      children: [
+        if (working.isNotEmpty)
+          ListTile(
+            dense: true,
+            leading: Icon(Icons.wifi_tethering, color: scheme.primary),
+            title: Text(nearbyCount == 0
+                ? 'Ищем устройства рядом: ${working.join(', ')}'
+                : 'Рядом устройств Verse: $nearbyCount'),
+          ),
+        for (final e in broken.entries)
+          MaterialBanner(
+            leading: const Icon(Icons.portable_wifi_off),
+            content: Text('${e.key}: ${e.value}'),
+            actions: [
+              TextButton(onPressed: core.startTransports, child: const Text('Повторить')),
+            ],
+          ),
       ],
     );
   }
@@ -121,7 +128,7 @@ class _ContactTile extends StatelessWidget {
         child: CircleAvatar(child: Text(contact.name.characters.first.toUpperCase())),
       ),
       title: Text(contact.name),
-      subtitle: Text(online ? 'рядом' : 'не в зоне Bluetooth'),
+      subtitle: Text(online ? 'рядом' : 'не рядом'),
       onTap: () => Navigator.push(
         context,
         MaterialPageRoute(builder: (_) => ChatScreen(core: core, contact: contact)),

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
@@ -15,8 +17,16 @@ class AddContactScreen extends StatefulWidget {
 class _AddContactScreenState extends State<AddContactScreen> {
   bool _done = false;
 
-  void _tryAdd(String text) {
-    if (_done || !text.trim().startsWith('VERSE1:')) return;
+  void _tryAdd(String text, {bool scanned = false}) {
+    if (_done) return;
+    if (!text.trim().startsWith('VERSE1:')) {
+      // The camera sees all sorts of codes; only complain about pasted text.
+      if (!scanned) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('Это не код Verse')));
+      }
+      return;
+    }
     try {
       final c = widget.core.addContact(text);
       _done = true;
@@ -68,14 +78,62 @@ class _AddContactScreenState extends State<AddContactScreen> {
           ),
         ],
       ),
-      body: MobileScanner(
-        onDetect: (capture) {
-          for (final b in capture.barcodes) {
-            final v = b.rawValue;
-            if (v != null) _tryAdd(v);
-          }
-        },
-      ),
+      body: Platform.isAndroid || Platform.isIOS
+          ? MobileScanner(
+              onDetect: (capture) {
+                for (final b in capture.barcodes) {
+                  final v = b.rawValue;
+                  if (v != null) _tryAdd(v, scanned: true);
+                }
+              },
+            )
+          : _PasteBox(onAdd: _tryAdd),
     );
+  }
+}
+
+/// On a computer there is no camera scanner: paste the code instead.
+class _PasteBox extends StatefulWidget {
+  const _PasteBox({required this.onAdd});
+  final void Function(String) onAdd;
+
+  @override
+  State<_PasteBox> createState() => _PasteBoxState();
+}
+
+class _PasteBoxState extends State<_PasteBox> {
+  final _ctrl = TextEditingController();
+
+  @override
+  Widget build(BuildContext context) {
+    return ListView(
+      padding: const EdgeInsets.all(24),
+      children: [
+        const Text(
+          'На телефоне откройте «Мой QR-код» → «Скопировать код текстом», '
+          'перешлите текст на компьютер (например, себе в мессенджер) и вставьте сюда.',
+        ),
+        const SizedBox(height: 16),
+        TextField(
+          controller: _ctrl,
+          maxLines: 5,
+          decoration: const InputDecoration(
+            hintText: 'VERSE1:…',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        const SizedBox(height: 16),
+        FilledButton(
+          onPressed: () => widget.onAdd(_ctrl.text),
+          child: const Text('Добавить'),
+        ),
+      ],
+    );
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
   }
 }
