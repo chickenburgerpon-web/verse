@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'screens/home.dart';
 import 'screens/name.dart';
+import 'screens/update_gate.dart';
 import 'src/core.dart';
 import 'theme.dart';
 
@@ -28,6 +29,9 @@ class _VerseAppState extends State<VerseApp> {
       theme: VerseTheme.light(),
       darkTheme: VerseTheme.dark(),
       themeMode: ThemeMode.dark,
+      // The update check runs on its own, so even a core that fails to start
+      // (an old bug, say) can be fixed by updating.
+      builder: (context, child) => UpdateGate(child: child!),
       home: FutureBuilder<VerseCore>(
         future: _core,
         builder: (context, snap) {

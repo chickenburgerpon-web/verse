@@ -1,0 +1,149 @@
+name: Release
+
+# Run by hand: Actions → Release → Run workflow, enter a version like 0.2.0.
+# Builds the Android APK and the Windows app, publishes a GitHub Release with
+# them and verse-update.json. Installed apps read that file on launch and
+# offer to update themselves.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, e.g. 0.2.0"
+        required: true
+      notes:
+        description: "What's new (shown in the app)"
+        required: false
+        default: ""
+      mandatory:
+        description: "Users must update before using the app"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.v.outputs.build }}
+    steps:
+      - id: v
+        shell: bash
+        run: |
+          if ! [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::error::Version must look like 1.2.3"; exit 1
+          fi
+          # 1.2.3 -> 1002003: always grows with the version, fits Android's versionCode.
+          build=$(( BASH_REMATCH[1] * 1000000 + BASH_REMATCH[2] * 1000 + BASH_REMATCH[3] ))
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+  android:
+    needs: meta
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.1"
+          channel: stable
+          cache: true
+      - name: Signing key
+        shell: bash
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE" ]; then
+            echo "::error::Secret ANDROID_KEYSTORE_BASE64 is missing: without a fixed key apps can't update in place"; exit 1
+          fi
+          echo "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/verse.jks"
+          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=verse\nkeyPassword=%s\n' \
+            "$RUNNER_TEMP/verse.jks" "$PASSWORD" "$PASSWORD" > android/key.properties
+      - run: flutter pub get
+      - run: >
+          flutter build apk --release
+          --build-name=$VERSION --build-number=${{ needs.meta.outputs.build }}
+          --dart-define=VERSE_VERSION=$VERSION --dart-define=VERSE_BUILD=${{ needs.meta.outputs.build }}
+      - run: mv build/app/outputs/flutter-apk/app-release.apk ../verse-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: verse-android.apk
+
+  windows:
+    needs: meta
+    runs-on: windows-latest
+    env:
+      CARGO_TARGET_DIR: C:\vt
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.1"
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: >
+          flutter build windows --release
+          --build-name=${{ env.VERSION }} --build-number=${{ needs.meta.outputs.build }}
+          --dart-define=VERSE_VERSION=${{ env.VERSION }} --dart-define=VERSE_BUILD=${{ needs.meta.outputs.build }}
+      # Files at the zip's root: the updater unpacks it straight over the app folder.
+      - run: Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath ..\verse-windows.zip
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: verse-windows.zip
+
+  publish:
+    needs: [meta, android, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Manifest
+        env:
+          BUILD: ${{ needs.meta.outputs.build }}
+          NOTES: ${{ inputs.notes }}
+          MANDATORY: ${{ inputs.mandatory }}
+          REPO: ${{ github.repository }}
+        run: |
+          base="https://github.com/$REPO/releases/download/v$VERSION"
+          asset() {
+            jq -n --arg url "$base/$1" --arg sha "$(sha256sum "out/$1" | cut -d' ' -f1)" \
+              --argjson size "$(stat -c%s "out/$1")" '{url: $url, sha256: $sha, size: $size}'
+          }
+          if [ "$MANDATORY" = "true" ]; then min=$BUILD; else min=0; fi
+          jq -n --arg version "$VERSION" --argjson build "$BUILD" --argjson min "$min" \
+            --arg notes "$NOTES" \
+            --argjson android "$(asset verse-android.apk)" \
+            --argjson windows "$(asset verse-windows.zip)" \
+            '{version: $version, build: $build, min_build: $min, notes: $notes,
+              assets: {android: $android, windows: $windows}}' > out/verse-update.json
+          cat out/verse-update.json
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "Verse $VERSION" \
+            --notes "${NOTES:-Verse $VERSION}" \
+            out/verse-android.apk out/verse-windows.zip out/verse-update.json
