@@ -2,8 +2,10 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../src/call.dart';
 import '../src/core.dart';
 import '../src/models.dart';
+import 'call.dart';
 import 'common.dart';
 import 'contact_info.dart';
 
@@ -60,6 +62,18 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  void _call() {
+    final calls = CallManager.instance;
+    if (calls == null) return;
+    final call = calls.start(widget.contact.id);
+    if (call == null) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Сначала завершите текущий звонок')));
+      return;
+    }
+    openCallScreen(call, calls, widget.contact.name);
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -97,6 +111,13 @@ class _ChatScreenState extends State<ChatScreen> {
                 ],
               ),
             ),
+            actions: [
+              IconButton(
+                tooltip: 'Позвонить',
+                icon: const Icon(Icons.call_outlined),
+                onPressed: _call,
+              ),
+            ],
           ),
           body: Column(
             children: [

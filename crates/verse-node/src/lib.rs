@@ -53,6 +53,8 @@ pub const MAX_GROUP: usize = 50;
 pub const CHANNEL_CATCH_UP: u32 = 20;
 /// Name shown for someone who wrote to us before their profile arrived.
 pub const UNKNOWN_NAME: &str = "Новый контакт";
+/// Longest call signal (an SDP offer with many codecs is a few KB).
+pub const MAX_SIGNAL: usize = 32 * 1024;
 
 const FRAME_HANDSHAKE: u8 = 1;
 const FRAME_DATA: u8 = 2;
@@ -111,6 +113,12 @@ pub enum Event {
     GroupUpdated([u8; 16]),
     /// A new post in the update channel.
     ChannelPost(ChannelPost),
+    /// A live call signal from a contact (offer, answer, ICE candidate,
+    /// hang-up...). Not stored: it only matters while the call is on.
+    Signal {
+        peer: PublicIdentity,
+        data: String,
+    },
 }
 
 /// Bytes the transport must write to a link, in order.
@@ -130,6 +138,10 @@ enum Inner {
     },
     Receipt {
         packet_id: [u8; 16],
+    },
+    /// Call signalling. New variants go at the end: postcard numbers them.
+    Signal {
+        data: String,
     },
     /// The sender's profile, plus a prekey so we can add them to groups.
     Profile {
@@ -627,6 +639,29 @@ impl Node {
         Ok(())
     }
 
+    /// Send a live call signal to a contact right now. Unlike text it is not
+    /// stored or retried: a late signal is useless. Returns whether it left
+    /// this device (directly or to neighbours that pass it on).
+    pub fn send_signal(&mut self, to: &PublicIdentity, data: &str, now: i64) -> Result<bool> {
+        if data.len() > MAX_SIGNAL {
+            return Err(NodeError::TooLong);
+        }
+        if self.store.contact(to)?.is_none() {
+            return Err(NodeError::UnknownContact);
+        }
+        let packet = self.seal(
+            to,
+            &Inner::Signal {
+                data: data.to_string(),
+            },
+            now,
+        )?;
+        if self.send_packet_to(to, &packet)? {
+            return Ok(true);
+        }
+        self.spread(&packet, None)
+    }
+
     pub fn poll_output(&mut self) -> Option<Output> {
         self.outputs.pop_front()
     }
@@ -832,15 +867,22 @@ impl Node {
             })?;
             self.events.push_back(Event::ContactUpdated(peer));
         }
-        let inner: Inner =
-            postcard::from_bytes(&plain).map_err(|_| verse_core::Error::Malformed)?;
-        if let Inner::Receipt { packet_id } = inner {
-            self.on_receipt(&peer, packet_id)?;
+        let Ok(inner) = postcard::from_bytes::<Inner>(&plain) else {
+            // A kind of message from a newer version: skip it, keep the link.
             return Ok(());
+        };
+        match inner {
+            Inner::Receipt { packet_id } => return self.on_receipt(&peer, packet_id),
+            // Live call signals are not queued, so they need no receipt.
+            Inner::Signal { data } => {
+                self.events.push_back(Event::Signal { peer, data });
+                return Ok(());
+            }
+            _ => {}
         }
         self.store.set_seen_peer(&packet.id, &peer)?;
         match inner {
-            Inner::Receipt { .. } => unreachable!("handled above"),
+            Inner::Receipt { .. } | Inner::Signal { .. } => unreachable!("handled above"),
             Inner::Text { text, .. } => {
                 let c = self.store.contact(&peer)?.expect("added above");
                 if c.state == ContactState::Hidden {

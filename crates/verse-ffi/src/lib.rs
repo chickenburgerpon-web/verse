@@ -156,6 +156,10 @@ enum Request {
         peer: String,
         text: String,
     },
+    SendSignal {
+        peer: String,
+        data: String,
+    },
     LinkUp {
         link: u64,
         mtu: usize,
@@ -459,6 +463,9 @@ impl Api {
                 let id = self.node.send_text(&parse_peer(&peer)?, &text, now)?;
                 json!(id)
             }
+            Request::SendSignal { peer, data } => {
+                json!(self.node.send_signal(&parse_peer(&peer)?, &data, now)?)
+            }
             Request::LinkUp {
                 link,
                 mtu,
@@ -547,6 +554,9 @@ fn event_json(e: &Event) -> Value {
         Event::ContactUpdated(p) => json!({ "type": "contact", "peer": peer_hex(p) }),
         Event::GroupUpdated(g) => json!({ "type": "group", "group": hex::encode(g) }),
         Event::ChannelPost(p) => json!({ "type": "channel_post", "post": post_json(p) }),
+        Event::Signal { peer, data } => json!({
+            "type": "signal", "peer": peer_hex(peer), "data": data,
+        }),
     }
 }
 
