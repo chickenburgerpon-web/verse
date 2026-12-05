@@ -21,7 +21,14 @@ fn wait<T>(net: &Net, secs: u64, mut f: impl FnMut(NetEvent) -> Option<T>) -> T 
             }
         }
     }
-    panic!("timed out");
+    let i = net.info();
+    panic!(
+        "timed out; connected {} relays {} external {:?}\n{}",
+        i.connected,
+        i.relays,
+        i.external,
+        i.log.join("\n")
+    );
 }
 
 fn addr_of(net: &Net) -> Multiaddr {
