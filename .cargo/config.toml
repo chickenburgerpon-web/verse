@@ -1,0 +1,7 @@
+# The Flutter build hook runs cargo with a filtered environment, so CI or
+# shell variables do not reach it. Pin the iOS version here: rustc links for
+# it and the cc crate compiles C code (SQLCipher, OpenSSL) for it. Without
+# this they disagree and the link fails with "___chkstk_darwin" undefined.
+# Matches IPHONEOS_DEPLOYMENT_TARGET in app/ios/Runner.xcodeproj.
+[env]
+IPHONEOS_DEPLOYMENT_TARGET = "15.0"
