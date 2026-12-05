@@ -25,12 +25,15 @@ class MyCodeScreen extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 16),
-          Text(me.name ?? '', textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.titleLarge),
+          Text(
+            me.name ?? '',
+            textAlign: TextAlign.center,
+            style: Theme.of(context).textTheme.titleLarge,
+          ),
           const SizedBox(height: 16),
           const Text(
-            'Пусть собеседник отсканирует этот код в Verse. '
-            'Потом отсканируйте его код: контакт должен быть добавлен с обеих сторон.',
+            'Пусть собеседник отсканирует этот код в Verse и напишет вам: '
+            'его чат сразу появится у вас, сканировать в ответ не обязательно.',
             textAlign: TextAlign.center,
           ),
           const SizedBox(height: 16),

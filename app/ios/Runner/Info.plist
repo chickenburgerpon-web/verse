@@ -8,6 +8,8 @@
 	<string>Verse передаёт сообщения напрямую на телефоны рядом по Bluetooth, без интернета.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Verse находит устройства в той же Wi‑Fi сети и передаёт им сообщения напрямую.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Чтобы выбрать фото профиля.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Verse использует микрофон для звонков.</string>
 	<key>NSCameraUsageDescription</key>

@@ -73,7 +73,8 @@ impl ContactCard {
     }
 }
 
-fn clean_name(name: &str) -> Result<String, Error> {
+/// Trim a display name and check it is 1..=64 bytes with no control characters.
+pub fn clean_name(name: &str) -> Result<String, Error> {
     let name = name.trim();
     if name.is_empty() || name.len() > MAX_NAME_LEN || name.chars().any(char::is_control) {
         return Err(Error::Malformed);

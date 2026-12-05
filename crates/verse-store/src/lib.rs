@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use verse_core::{Identity, Packet, PrekeyBundle, PublicIdentity, Ratchet, Seed, SignedPrekey};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -68,12 +68,73 @@ impl MessageStatus {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// How a contact got into the list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContactState {
+    /// Added by us (QR code, link) or accepted.
+    #[default]
+    Contact = 0,
+    /// They wrote to us first; we have not accepted yet.
+    Request = 1,
+    /// Known only as a member of a shared group; not shown in the list.
+    Hidden = 2,
+}
+
+impl ContactState {
+    fn from_i64(v: i64) -> Result<Self> {
+        Ok(match v {
+            0 => Self::Contact,
+            1 => Self::Request,
+            2 => Self::Hidden,
+            _ => return Err(StoreError::Corrupt),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Contact {
     pub identity: PublicIdentity,
     pub name: String,
     pub bundle: Option<PrekeyBundle>,
     pub added_at: i64,
+    /// Short "about me" text from their profile.
+    pub about: String,
+    /// Small JPEG picture from their profile.
+    pub avatar: Option<Vec<u8>>,
+    pub state: ContactState,
+    /// Version of their profile we have, to ignore stale updates.
+    pub profile_ver: i64,
+}
+
+/// Our own editable profile, sent to contacts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Profile {
+    pub name: String,
+    pub about: String,
+    pub avatar: Option<Vec<u8>>,
+    /// Grows by one with every change.
+    pub version: i64,
+}
+
+/// A group chat. Messages go to every member pairwise, end-to-end encrypted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group {
+    pub id: [u8; 16],
+    pub name: String,
+    /// Who created it; only they can change the member list.
+    pub owner: PublicIdentity,
+    /// Everyone in the group, us included.
+    pub members: Vec<PublicIdentity>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// One post of the update channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelPost {
+    pub seq: u64,
+    pub at: i64,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +147,8 @@ pub struct Message {
     pub status: MessageStatus,
     /// Id of the packet that carried this message, if it went over the network.
     pub packet_id: Option<[u8; 16]>,
+    /// Set for group messages; `peer` is then the author.
+    pub group: Option<[u8; 16]>,
 }
 
 fn identity_bytes(p: &PublicIdentity) -> Vec<u8> {
@@ -196,6 +259,44 @@ impl Store {
                  COMMIT;",
             )?;
         }
+        if version < 4 {
+            // Profiles, message requests, groups and the update channel.
+            self.conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE contacts ADD COLUMN about TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE contacts ADD COLUMN avatar BLOB;
+                 ALTER TABLE contacts ADD COLUMN state INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE contacts ADD COLUMN profile_ver INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE contacts ADD COLUMN profile_sent INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE messages ADD COLUMN group_id BLOB;
+                 CREATE INDEX messages_by_group ON messages(group_id, id);
+                 CREATE TABLE message_packets (
+                     packet_id BLOB PRIMARY KEY,
+                     message_id INTEGER NOT NULL);
+                 ALTER TABLE seen ADD COLUMN peer BLOB;
+                 CREATE TABLE vgroups (
+                     id BLOB PRIMARY KEY,
+                     name TEXT NOT NULL,
+                     owner BLOB NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL);
+                 CREATE TABLE group_members (
+                     group_id BLOB NOT NULL,
+                     member BLOB NOT NULL,
+                     PRIMARY KEY (group_id, member));
+                 CREATE TABLE old_sessions (
+                     peer BLOB PRIMARY KEY,
+                     state BLOB NOT NULL,
+                     updated_at INTEGER NOT NULL);
+                 CREATE TABLE channel_posts (
+                     seq INTEGER PRIMARY KEY,
+                     at INTEGER NOT NULL,
+                     text TEXT NOT NULL,
+                     packet BLOB NOT NULL);
+                 PRAGMA user_version = 4;
+                 COMMIT;",
+            )?;
+        }
         Ok(())
     }
 
@@ -242,24 +343,81 @@ impl Store {
         Ok(Identity::from_seed(seed.clone()))
     }
 
-    /// The name shown in our own contact card.
-    pub fn profile_name(&self) -> Result<Option<String>> {
-        let v: Option<Vec<u8>> = self
+    fn meta(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
             .conn
-            .query_row("SELECT value FROM meta WHERE key = 'name'", [], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        v.map(|b| String::from_utf8(b).map_err(|_| StoreError::Corrupt))
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    fn set_meta(&self, key: &str, value: Option<&[u8]>) -> Result<()> {
+        match value {
+            Some(v) => self.conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![key, v],
+            )?,
+            None => self
+                .conn
+                .execute("DELETE FROM meta WHERE key = ?1", [key])?,
+        };
+        Ok(())
+    }
+
+    fn meta_string(&self, key: &str) -> Result<Option<String>> {
+        self.meta(key)?
+            .map(|b| String::from_utf8(b).map_err(|_| StoreError::Corrupt))
             .transpose()
     }
 
+    /// The name shown in our own contact card.
+    pub fn profile_name(&self) -> Result<Option<String>> {
+        self.meta_string("name")
+    }
+
     pub fn set_profile_name(&self, name: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES ('name', ?1)",
-            [name.as_bytes()],
-        )?;
-        Ok(())
+        let mut p = self.profile()?;
+        p.name = name.to_string();
+        self.set_profile(&p).map(|_| ())
+    }
+
+    /// Our whole profile. Empty name if none was set yet.
+    pub fn profile(&self) -> Result<Profile> {
+        let version = match self.meta("profile_ver")? {
+            Some(b) => i64::from_be_bytes(b.try_into().map_err(|_| StoreError::Corrupt)?),
+            None => 0,
+        };
+        Ok(Profile {
+            name: self.profile_name()?.unwrap_or_default(),
+            about: self.meta_string("about")?.unwrap_or_default(),
+            avatar: self.meta("avatar")?,
+            version,
+        })
+    }
+
+    /// Save our profile; its version is bumped and returned in the result.
+    pub fn set_profile(&self, p: &Profile) -> Result<i64> {
+        let version = self.profile()?.version + 1;
+        let tx = self.conn.unchecked_transaction()?;
+        self.set_meta("name", Some(p.name.as_bytes()))?;
+        self.set_meta("about", Some(p.about.as_bytes()))?;
+        self.set_meta("avatar", p.avatar.as_deref())?;
+        self.set_meta("profile_ver", Some(&version.to_be_bytes()))?;
+        tx.commit()?;
+        Ok(version)
+    }
+
+    /// Secret key of the update channel, on the creator's device only.
+    pub fn channel_seed(&self) -> Result<Option<Seed>> {
+        self.meta("channel_seed")?
+            .map(|b| {
+                let arr: [u8; 32] = b.as_slice().try_into().map_err(|_| StoreError::Corrupt)?;
+                Ok(Seed::from_bytes(arr))
+            })
+            .transpose()
+    }
+
+    pub fn set_channel_seed(&self, seed: Option<&Seed>) -> Result<()> {
+        self.set_meta("channel_seed", seed.map(|s| s.as_bytes().as_slice()))
     }
 
     // ---- prekeys --------------------------------------------------------
@@ -308,19 +466,26 @@ impl Store {
 
     // ---- contacts -------------------------------------------------------
 
+    /// Insert or update a contact. Keeps what we already sent them.
     pub fn add_contact(&self, contact: &Contact) -> Result<()> {
         let bundle = contact
             .bundle
             .map(|b| postcard::to_allocvec(&b).map_err(|_| StoreError::Corrupt))
             .transpose()?;
         self.conn.execute(
-            "INSERT OR REPLACE INTO contacts (identity, name, bundle, added_at) \
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO contacts (identity, name, bundle, added_at, about, avatar, state, profile_ver) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT(identity) DO UPDATE SET name = ?2, bundle = ?3, added_at = ?4, \
+             about = ?5, avatar = ?6, state = ?7, profile_ver = ?8",
             params![
                 identity_bytes(&contact.identity),
                 contact.name,
                 bundle,
-                contact.added_at
+                contact.added_at,
+                contact.about,
+                contact.avatar,
+                contact.state as i64,
+                contact.profile_ver,
             ],
         )?;
         Ok(())
@@ -329,7 +494,7 @@ impl Store {
     pub fn contact(&self, identity: &PublicIdentity) -> Result<Option<Contact>> {
         self.conn
             .query_row(
-                "SELECT identity, name, bundle, added_at FROM contacts WHERE identity = ?1",
+                &format!("SELECT {CONTACT_COLUMNS} FROM contacts WHERE identity = ?1"),
                 [identity_bytes(identity)],
                 row_raw_contact,
             )
@@ -338,12 +503,42 @@ impl Store {
             .transpose()
     }
 
+    /// Every contact, hidden group members included.
     pub fn contacts(&self) -> Result<Vec<Contact>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT identity, name, bundle, added_at FROM contacts ORDER BY name")?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {CONTACT_COLUMNS} FROM contacts ORDER BY name"
+        ))?;
         let rows = stmt.query_map([], row_raw_contact)?;
         rows.map(|r| contact_from_raw(r?)).collect()
+    }
+
+    pub fn set_contact_state(&self, identity: &PublicIdentity, state: ContactState) -> Result<()> {
+        self.conn.execute(
+            "UPDATE contacts SET state = ?2 WHERE identity = ?1",
+            params![identity_bytes(identity), state as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Version of our profile this contact has been sent.
+    pub fn profile_sent(&self, identity: &PublicIdentity) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT profile_sent FROM contacts WHERE identity = ?1",
+                [identity_bytes(identity)],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    pub fn set_profile_sent(&self, identity: &PublicIdentity, version: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE contacts SET profile_sent = ?2 WHERE identity = ?1",
+            params![identity_bytes(identity), version],
+        )?;
+        Ok(())
     }
 
     /// Remove a contact together with their session and message history.
@@ -352,6 +547,7 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM contacts WHERE identity = ?1", [&key])?;
         tx.execute("DELETE FROM sessions WHERE peer = ?1", [&key])?;
+        tx.execute("DELETE FROM old_sessions WHERE peer = ?1", [&key])?;
         tx.execute("DELETE FROM messages WHERE peer = ?1", [&key])?;
         tx.commit()?;
         Ok(())
@@ -387,6 +583,66 @@ impl Store {
                 Ok(Some(r?))
             }
         }
+    }
+
+    /// Keep the current session with `peer` aside, still able to decrypt,
+    /// before a new one replaces it. This happens when both people start a
+    /// session at the same time: each side then sends on one and receives on
+    /// the other, and nothing is lost.
+    pub fn archive_session(&self, peer: &PublicIdentity) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO old_sessions (peer, state, updated_at) \
+             SELECT peer, state, updated_at FROM sessions WHERE peer = ?1",
+            [identity_bytes(peer)],
+        )?;
+        Ok(())
+    }
+
+    pub fn old_session(&self, peer: &PublicIdentity) -> Result<Option<Ratchet>> {
+        let state: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT state FROM old_sessions WHERE peer = ?1",
+                [identity_bytes(peer)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match state {
+            None => Ok(None),
+            Some(mut s) => {
+                let r = Ratchet::from_bytes(&s);
+                s.zeroize();
+                Ok(Some(r?))
+            }
+        }
+    }
+
+    pub fn save_old_session(&self, session: &Ratchet, now: i64) -> Result<()> {
+        let mut state = session.to_bytes()?;
+        let res = self.conn.execute(
+            "INSERT OR REPLACE INTO old_sessions (peer, state, updated_at) VALUES (?1, ?2, ?3)",
+            params![identity_bytes(session.peer()), state, now],
+        );
+        state.zeroize();
+        res?;
+        Ok(())
+    }
+
+    /// Current and archived sessions (`true` = archived), most recently
+    /// used first, to find which one an incoming message belongs to.
+    pub fn all_sessions(&self) -> Result<Vec<(Ratchet, bool)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT state, 0, updated_at FROM sessions UNION ALL \
+             SELECT state, 1, updated_at FROM old_sessions ORDER BY 3 DESC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, bool>(1)?)))?;
+        rows.map(|r| {
+            let (mut s, old) = r?;
+            let out = Ratchet::from_bytes(&s);
+            s.zeroize();
+            Ok((out?, old))
+        })
+        .collect()
     }
 
     /// All sessions, most recently used first. Used to find which contact an
@@ -431,10 +687,88 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// A message in group `group` written by `author`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_group_message(
+        &self,
+        group: &[u8; 16],
+        author: &PublicIdentity,
+        outgoing: bool,
+        body: &[u8],
+        at: i64,
+        status: MessageStatus,
+        packet_id: Option<&[u8; 16]>,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO messages (peer, outgoing, body, at, status, packet_id, group_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                identity_bytes(author),
+                outgoing,
+                body,
+                at,
+                status as i64,
+                packet_id.map(|p| p.as_slice()),
+                group.as_slice()
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// One of several packets carrying the same message (group fan-out).
+    pub fn link_packet(&self, packet_id: &[u8; 16], message_id: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO message_packets (packet_id, message_id) VALUES (?1, ?2)",
+            params![packet_id.as_slice(), message_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn message(&self, id: i64) -> Result<Option<Message>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1"
+        ))?;
+        let mut rows = stmt.query_map([id], raw_message)?;
+        rows.next().transpose()?.map(message_from_raw).transpose()
+    }
+
+    /// Newest message of a one-to-one chat, for the chat list.
+    pub fn last_message(&self, peer: &PublicIdentity) -> Result<Option<Message>> {
+        Ok(self.messages(peer, None, 1)?.pop())
+    }
+
+    /// Newest message of a group, for the chat list.
+    pub fn last_group_message(&self, group: &[u8; 16]) -> Result<Option<Message>> {
+        Ok(self.group_messages(group, None, 1)?.pop())
+    }
+
+    /// One page of a group chat, oldest first (like [`Store::messages`]).
+    pub fn group_messages(
+        &self,
+        group: &[u8; 16],
+        before_id: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<Message>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages \
+             WHERE group_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(
+            params![group.as_slice(), before_id.unwrap_or(i64::MAX), limit],
+            raw_message,
+        )?;
+        let mut out = rows
+            .map(|r| message_from_raw(r?))
+            .collect::<Result<Vec<_>>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
     /// The message carried by packet `packet_id`, if we have one.
     pub fn message_by_packet(&self, packet_id: &[u8; 16]) -> Result<Option<Message>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE packet_id = ?1"
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE packet_id = ?1 \
+             OR id = (SELECT message_id FROM message_packets WHERE packet_id = ?1) LIMIT 1"
         ))?;
         let mut rows = stmt.query_map([packet_id.as_slice()], raw_message)?;
         rows.next().transpose()?.map(message_from_raw).transpose()
@@ -458,7 +792,7 @@ impl Store {
     ) -> Result<Vec<Message>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {MESSAGE_COLUMNS} FROM messages \
-             WHERE peer = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3"
+             WHERE peer = ?1 AND group_id IS NULL AND id < ?2 ORDER BY id DESC LIMIT ?3"
         ))?;
         let rows = stmt.query_map(
             params![identity_bytes(peer), before_id.unwrap_or(i64::MAX), limit],
@@ -549,6 +883,161 @@ impl Store {
         Ok(n == 1)
     }
 
+    /// Remember who sent a packet, to answer repeats with a receipt.
+    pub fn set_seen_peer(&self, id: &[u8; 16], peer: &PublicIdentity) -> Result<()> {
+        self.conn.execute(
+            "UPDATE seen SET peer = ?2 WHERE id = ?1",
+            params![id.as_slice(), identity_bytes(peer)],
+        )?;
+        Ok(())
+    }
+
+    pub fn seen_peer(&self, id: &[u8; 16]) -> Result<Option<PublicIdentity>> {
+        let v: Option<Option<Vec<u8>>> = self
+            .conn
+            .query_row(
+                "SELECT peer FROM seen WHERE id = ?1",
+                [id.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        v.flatten().map(|b| identity_from(&b)).transpose()
+    }
+
+    // ---- groups ---------------------------------------------------------
+
+    /// Insert or replace a group and its member list.
+    pub fn save_group(&self, g: &Group) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO vgroups (id, name, owner, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                g.id.as_slice(),
+                g.name,
+                identity_bytes(&g.owner),
+                g.created_at,
+                g.updated_at
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM group_members WHERE group_id = ?1",
+            [g.id.as_slice()],
+        )?;
+        for m in &g.members {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_members (group_id, member) VALUES (?1, ?2)",
+                params![g.id.as_slice(), identity_bytes(m)],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn group(&self, id: &[u8; 16]) -> Result<Option<Group>> {
+        let row: Option<(String, Vec<u8>, i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT name, owner, created_at, updated_at FROM vgroups WHERE id = ?1",
+                [id.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((name, owner, created_at, updated_at)) = row else {
+            return Ok(None);
+        };
+        let mut stmt = self
+            .conn
+            .prepare("SELECT member FROM group_members WHERE group_id = ?1")?;
+        let members = stmt
+            .query_map([id.as_slice()], |r| r.get::<_, Vec<u8>>(0))?
+            .map(|r| identity_from(&r?))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(Group {
+            id: *id,
+            name,
+            owner: identity_from(&owner)?,
+            members,
+            created_at,
+            updated_at,
+        }))
+    }
+
+    pub fn groups(&self) -> Result<Vec<Group>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM vgroups ORDER BY created_at")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::new();
+        for id in ids {
+            let id: [u8; 16] = id.as_slice().try_into().map_err(|_| StoreError::Corrupt)?;
+            out.extend(self.group(&id)?);
+        }
+        Ok(out)
+    }
+
+    /// Forget a group and its messages.
+    pub fn remove_group(&self, id: &[u8; 16]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM vgroups WHERE id = ?1", [id.as_slice()])?;
+        tx.execute(
+            "DELETE FROM group_members WHERE group_id = ?1",
+            [id.as_slice()],
+        )?;
+        tx.execute("DELETE FROM messages WHERE group_id = ?1", [id.as_slice()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---- update channel -------------------------------------------------
+
+    /// Keep a verified channel post and the packet that carried it, to hand
+    /// on to others. Returns false if we already had it.
+    pub fn add_channel_post(&self, post: &ChannelPost, packet: &Packet) -> Result<bool> {
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO channel_posts (seq, at, text, packet) VALUES (?1, ?2, ?3, ?4)",
+            params![post.seq as i64, post.at, post.text, packet.encode()?],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Posts with a sequence number below `before` (or the newest), oldest first.
+    pub fn channel_posts(&self, before: Option<u64>, limit: u32) -> Result<Vec<ChannelPost>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, at, text FROM channel_posts WHERE seq < ?1 ORDER BY seq DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![before.map_or(i64::MAX, |b| b as i64), limit], |r| {
+            Ok(ChannelPost {
+                seq: r.get::<_, i64>(0)? as u64,
+                at: r.get(1)?,
+                text: r.get(2)?,
+            })
+        })?;
+        let mut out = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Packets of posts newer than `after` (at most the newest `limit`),
+    /// to hand to a neighbour who is behind.
+    pub fn channel_packets_after(&self, after: u64, limit: u32) -> Result<Vec<Packet>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT packet FROM channel_posts WHERE seq > ?1 ORDER BY seq DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![after as i64, limit], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|r| Ok(Packet::decode(&r?)?)).collect()
+    }
+
+    /// Highest sequence number we have.
+    pub fn channel_head(&self) -> Result<u64> {
+        let v: Option<i64> =
+            self.conn
+                .query_row("SELECT max(seq) FROM channel_posts", [], |r| r.get(0))?;
+        Ok(v.unwrap_or(0) as u64)
+    }
+
     /// Housekeeping: forget old seen-ids and drop expired packets.
     pub fn prune(&self, seen_before: i64, now: i64) -> Result<()> {
         self.conn
@@ -559,9 +1048,18 @@ impl Store {
     }
 }
 
-const MESSAGE_COLUMNS: &str = "id, peer, outgoing, body, at, status, packet_id";
+const MESSAGE_COLUMNS: &str = "id, peer, outgoing, body, at, status, packet_id, group_id";
 
-type RawMessage = (i64, Vec<u8>, bool, Vec<u8>, i64, i64, Option<Vec<u8>>);
+type RawMessage = (
+    i64,
+    Vec<u8>,
+    bool,
+    Vec<u8>,
+    i64,
+    i64,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+);
 
 fn raw_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawMessage> {
     Ok((
@@ -572,11 +1070,12 @@ fn raw_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawMessage> {
         r.get(4)?,
         r.get(5)?,
         r.get(6)?,
+        r.get(7)?,
     ))
 }
 
 fn message_from_raw(
-    (id, peer, outgoing, body, at, status, packet_id): RawMessage,
+    (id, peer, outgoing, body, at, status, packet_id, group): RawMessage,
 ) -> Result<Message> {
     Ok(Message {
         id,
@@ -588,16 +1087,41 @@ fn message_from_raw(
         packet_id: packet_id
             .map(|p| p.as_slice().try_into().map_err(|_| StoreError::Corrupt))
             .transpose()?,
+        group: group
+            .map(|g| g.as_slice().try_into().map_err(|_| StoreError::Corrupt))
+            .transpose()?,
     })
 }
 
-type RawContact = (Vec<u8>, String, Option<Vec<u8>>, i64);
+const CONTACT_COLUMNS: &str = "identity, name, bundle, added_at, about, avatar, state, profile_ver";
+
+type RawContact = (
+    Vec<u8>,
+    String,
+    Option<Vec<u8>>,
+    i64,
+    String,
+    Option<Vec<u8>>,
+    i64,
+    i64,
+);
 
 fn row_raw_contact(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawContact> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+        r.get(7)?,
+    ))
 }
 
-fn contact_from_raw((identity, name, bundle, added_at): RawContact) -> Result<Contact> {
+fn contact_from_raw(
+    (identity, name, bundle, added_at, about, avatar, state, profile_ver): RawContact,
+) -> Result<Contact> {
     Ok(Contact {
         identity: identity_from(&identity)?,
         name,
@@ -605,6 +1129,10 @@ fn contact_from_raw((identity, name, bundle, added_at): RawContact) -> Result<Co
             .map(|b| postcard::from_bytes(&b).map_err(|_| StoreError::Corrupt))
             .transpose()?,
         added_at,
+        about,
+        avatar,
+        state: ContactState::from_i64(state)?,
+        profile_ver,
     })
 }
 
@@ -689,6 +1217,7 @@ mod tests {
             name: "Боб".into(),
             bundle: Some(pk.bundle(&bob)),
             added_at: 10,
+            ..Default::default()
         };
         s.add_contact(&c).unwrap();
         assert_eq!(s.contact(&bob.public()).unwrap(), Some(c.clone()));

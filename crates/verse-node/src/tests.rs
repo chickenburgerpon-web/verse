@@ -1,4 +1,5 @@
 use super::*;
+use verse_core::Identity;
 
 const T0: i64 = 1_765_000_000_000;
 
@@ -26,8 +27,8 @@ impl Net {
     }
 
     fn befriend(&mut self) {
-        self.a.set_name("Аня").unwrap();
-        self.b.set_name("Боря").unwrap();
+        self.a.set_name("Аня", T0).unwrap();
+        self.b.set_name("Боря", T0).unwrap();
         let ca = self.a.my_card().unwrap();
         let cb = self.b.my_card().unwrap();
         self.a.add_contact(&cb, T0).unwrap();
@@ -194,8 +195,10 @@ fn retry_on_tick() {
 }
 
 #[test]
-fn strangers_cannot_message_us() {
+fn stranger_who_has_our_card_shows_up_as_request() {
     let mut net = Net::new();
+    net.a.set_name("Аня", T0).unwrap();
+    net.b.set_name("Боря", T0).unwrap();
     // Only `a` knows `b`; `b` never added `a`.
     let cb = net.b.my_card().unwrap();
     net.a.add_contact(&cb, T0).unwrap();
@@ -206,10 +209,179 @@ fn strangers_cannot_message_us() {
         peer: net.a.identity(),
         is_contact: false
     }));
-    net.a.send_text(&net.b.identity(), "spam", T0).unwrap();
+    net.a
+        .send_text(&net.b.identity(), "привет, это Аня", T0)
+        .unwrap();
     net.pump(T0);
-    assert!(received(&mut net.b).is_empty());
-    assert!(net.b.send_text(&net.a.identity(), "hi", T0).is_err());
+    let ev = events(&mut net.b);
+    assert!(ev.contains(&Event::ContactUpdated(net.a.identity())));
+    let c = net.b.store().contact(&net.a.identity()).unwrap().unwrap();
+    assert_eq!(c.state, ContactState::Request);
+    assert_eq!(c.name, "Аня", "the profile came with the first message");
+    assert!(c.bundle.is_some());
+    let msgs = net.b.store().messages(&net.a.identity(), None, 10).unwrap();
+    assert_eq!(msgs.len(), 1);
+    // Answering accepts them; the answer reaches `a`.
+    net.b.send_text(&net.a.identity(), "привет", T0).unwrap();
+    net.pump(T0);
+    assert_eq!(received(&mut net.a), vec!["привет"]);
+    let c = net.b.store().contact(&net.a.identity()).unwrap().unwrap();
+    assert_eq!(c.state, ContactState::Contact);
+}
+
+#[test]
+fn profile_changes_reach_contacts() {
+    let mut net = Net::new();
+    net.befriend();
+    net.connect(185, T0);
+    // Both write first at the same moment: two sessions start at once.
+    net.a.send_text(&net.b.identity(), "1", T0).unwrap();
+    net.b.send_text(&net.a.identity(), "2", T0).unwrap();
+    net.pump(T0);
+    assert_eq!(received(&mut net.a), vec!["2"]);
+    assert_eq!(received(&mut net.b), vec!["1"]);
+    for i in 0..3 {
+        net.a.send_text(&net.b.identity(), "a", T0).unwrap();
+        net.b.send_text(&net.a.identity(), "b", T0).unwrap();
+        net.pump(T0);
+        assert_eq!(received(&mut net.b), vec!["a"], "round {i}");
+        assert_eq!(received(&mut net.a), vec!["b"], "round {i}");
+    }
+    assert!(net.a.store().queued_packets(None, T0).unwrap().is_empty());
+    let avatar = vec![0xFF, 0xD8, 1, 2, 3];
+    net.a
+        .set_profile("Анна", "Пишу код", Some(avatar.clone()), T0 + 10)
+        .unwrap();
+    net.pump(T0 + 10);
+    assert!(events(&mut net.b).contains(&Event::ContactUpdated(net.a.identity())));
+    let c = net.b.store().contact(&net.a.identity()).unwrap().unwrap();
+    assert_eq!((c.name.as_str(), c.about.as_str()), ("Анна", "Пишу код"));
+    assert_eq!(c.avatar, Some(avatar));
+    // Too large a picture or an empty name is refused.
+    assert!(net
+        .a
+        .set_profile("Анна", "", Some(vec![0; MAX_AVATAR + 1]), T0)
+        .is_err());
+    assert!(net.a.set_profile(" ", "", None, T0).is_err());
+    // It is kept across restarts.
+    let p = net.a.profile().unwrap();
+    assert_eq!(p.about, "Пишу код");
+}
+
+#[test]
+fn group_chat_between_three() {
+    // 0 knows 1 and 2; 1 and 2 do not know each other.
+    let mut m = Mesh::new(3);
+    for (i, n) in ["Миша", "Оля", "Петя"].iter().enumerate() {
+        m.nodes[i].set_name(n, T0).unwrap();
+    }
+    m.befriend(0, 1);
+    m.befriend(0, 2);
+    m.connect(0, 1, T0);
+    m.connect(0, 2, T0);
+    m.connect(1, 2, T0);
+    let ids: Vec<_> = m.nodes.iter().map(|n| n.identity()).collect();
+    let g = m.nodes[0]
+        .create_group("Друзья", &[ids[1], ids[2]], T0)
+        .unwrap();
+    m.pump(T0);
+    for n in &m.nodes[1..3] {
+        let got = n.store().group(&g.id).unwrap().unwrap();
+        assert_eq!(got.name, "Друзья");
+        assert_eq!(got.members.len(), 3);
+        assert_eq!(got.owner, ids[0]);
+    }
+    // 1 never added 2, but can write to the group and 2 gets it.
+    let c = m.nodes[1].store().contact(&ids[2]).unwrap().unwrap();
+    assert_eq!((c.state, c.name.as_str()), (ContactState::Hidden, "Петя"));
+    m.nodes[1]
+        .send_group_text(&g.id, "всем привет", T0)
+        .unwrap();
+    m.pump(T0);
+    for i in [0, 2] {
+        let msgs = m.nodes[i].store().group_messages(&g.id, None, 10).unwrap();
+        assert_eq!(msgs.len(), 1, "node {i}");
+        assert_eq!(msgs[0].body, "всем привет".as_bytes());
+        assert_eq!(msgs[0].peer, ids[1]);
+        // Group messages stay out of the one-to-one chat.
+        assert!(m.nodes[i]
+            .store()
+            .messages(&ids[1], None, 10)
+            .unwrap()
+            .is_empty());
+    }
+    let mine = m.nodes[1].store().group_messages(&g.id, None, 10).unwrap();
+    assert_eq!(mine[0].status, MessageStatus::Delivered);
+    // Only the owner changes members; leaving removes us everywhere.
+    assert!(matches!(
+        m.nodes[1].add_group_members(&g.id, &[ids[0]], T0),
+        Err(NodeError::NotGroupOwner)
+    ));
+    m.nodes[2].leave_group(&g.id, T0).unwrap();
+    m.pump(T0);
+    assert!(m.nodes[2].store().group(&g.id).unwrap().is_none());
+    assert_eq!(
+        m.nodes[0]
+            .store()
+            .group(&g.id)
+            .unwrap()
+            .unwrap()
+            .members
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn channel_posts_spread_and_only_owner_can_post() {
+    let owner = Identity::generate();
+    let key = owner.public().sign;
+    let mut m = Mesh::new(4);
+    for n in &mut m.nodes {
+        n.set_channel_key(key);
+    }
+    assert!(matches!(
+        m.nodes[0].import_channel_key([7; 32]),
+        Err(NodeError::WrongChannelKey)
+    ));
+    assert!(matches!(
+        m.nodes[1].post_to_channel("фейк", T0),
+        Err(NodeError::NotChannelOwner)
+    ));
+    m.nodes[0]
+        .import_channel_key(*owner.seed().as_bytes())
+        .unwrap();
+    assert!(m.nodes[0].is_channel_owner().unwrap());
+    // A key made on a device works once the app is built with its public half.
+    let made = m.nodes[3].create_channel_key().unwrap();
+    assert_eq!(m.nodes[3].create_channel_key().unwrap(), made);
+    assert!(!m.nodes[3].is_channel_owner().unwrap());
+    assert!(m.nodes[3].post_to_channel("рано", T0).is_err());
+    m.nodes[3].set_channel_key(made);
+    assert!(m.nodes[3].is_channel_owner().unwrap());
+    m.nodes[3].set_channel_key(key);
+    // Posted while alone; nobody is connected yet.
+    m.nodes[0].post_to_channel("Версия 0.2", T0).unwrap();
+    // A chain of strangers 0-1-2: the post floods along it.
+    m.connect(0, 1, T0);
+    m.connect(1, 2, T0);
+    m.nodes[0].post_to_channel("Версия 0.3", T0 + 1).unwrap();
+    m.pump(T0 + 1);
+    for (i, n) in m.nodes.iter().enumerate().take(3).skip(1) {
+        let posts = n.store().channel_posts(None, 10).unwrap();
+        let texts: Vec<_> = posts.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts, vec!["Версия 0.2", "Версия 0.3"], "node {i}");
+    }
+    // 3 meets 2 later and catches up, though 0 is far away.
+    m.connect(3, 2, T0 + 5);
+    assert_eq!(m.nodes[3].store().channel_posts(None, 10).unwrap().len(), 2);
+    let ev = events(&mut m.nodes[3]);
+    assert_eq!(
+        ev.iter()
+            .filter(|e| matches!(e, Event::ChannelPost(_)))
+            .count(),
+        2
+    );
 }
 
 #[test]

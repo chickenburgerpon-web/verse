@@ -28,6 +28,7 @@ class VerseCore extends ChangeNotifier {
 
   final _messages = StreamController<ChatMessage>.broadcast();
   final _statuses = StreamController<(int, MessageStatus)>.broadcast();
+  final _posts = StreamController<ChannelPost>.broadcast();
   final _signals = StreamController<(String, String)>.broadcast();
 
   /// Peers connected right now, by link id.
@@ -51,6 +52,9 @@ class VerseCore extends ChangeNotifier {
 
   /// Incoming messages.
   Stream<ChatMessage> get messages => _messages.stream;
+
+  /// New posts of the update channel.
+  Stream<ChannelPost> get channelPosts => _posts.stream;
 
   /// Status changes of our own messages: (message id, new status).
   Stream<(int, MessageStatus)> get statuses => _statuses.stream;
@@ -140,6 +144,17 @@ class VerseCore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Save name, "about me" and picture (a small JPEG, or null).
+  void setProfile({required String name, required String about, Uint8List? avatar}) {
+    _call({
+      'op': 'set_profile',
+      'name': name,
+      'about': about,
+      'avatar': avatar == null ? null : base64Encode(avatar),
+    });
+    notifyListeners();
+  }
+
   Contact addContact(String card) {
     final c = Contact.fromJson(_call({'op': 'add_contact', 'card': card}) as Map<String, dynamic>);
     notifyListeners();
@@ -160,8 +175,90 @@ class VerseCore extends ChangeNotifier {
           .map((m) => ChatMessage.fromJson(m as Map<String, dynamic>))
           .toList();
 
-  int sendText(String peer, String text) =>
-      _call({'op': 'send_text', 'peer': peer, 'text': text}) as int;
+  int sendText(String peer, String text) {
+    final id = _call({'op': 'send_text', 'peer': peer, 'text': text}) as int;
+    notifyListeners();
+    return id;
+  }
+
+  void acceptContact(String id) {
+    _call({'op': 'accept_contact', 'peer': id});
+    notifyListeners();
+  }
+
+  // ---- groups ------------------------------------------------------------
+
+  List<Group> groups() => (_call({'op': 'groups'}) as List)
+      .map((g) => Group.fromJson(g as Map<String, dynamic>))
+      .toList();
+
+  Group? group(String id) {
+    for (final g in groups()) {
+      if (g.id == id) return g;
+    }
+    return null;
+  }
+
+  Group createGroup(String name, List<String> members) {
+    final g = Group.fromJson(
+      _call({'op': 'create_group', 'name': name, 'members': members}) as Map<String, dynamic>,
+    );
+    notifyListeners();
+    return g;
+  }
+
+  Group addGroupMembers(String group, List<String> members) {
+    final g = Group.fromJson(
+      _call({'op': 'add_group_members', 'group': group, 'members': members})
+          as Map<String, dynamic>,
+    );
+    notifyListeners();
+    return g;
+  }
+
+  void leaveGroup(String group) {
+    _call({'op': 'leave_group', 'group': group});
+    notifyListeners();
+  }
+
+  List<ChatMessage> groupHistory(String group, {int? before, int limit = 100}) =>
+      (_call({'op': 'group_messages', 'group': group, 'before': before, 'limit': limit}) as List)
+          .map((m) => ChatMessage.fromJson(m as Map<String, dynamic>))
+          .toList();
+
+  int sendGroupText(String group, String text) {
+    final id = _call({'op': 'send_group_text', 'group': group, 'text': text}) as int;
+    notifyListeners();
+    return id;
+  }
+
+  // ---- update channel ------------------------------------------------------
+
+  List<ChannelPost> channelHistory({int? before, int limit = 100}) =>
+      (_call({'op': 'channel_posts', 'before': before, 'limit': limit}) as List)
+          .map((p) => ChannelPost.fromJson(p as Map<String, dynamic>))
+          .toList();
+
+  ChannelPost postToChannel(String text) {
+    final p = ChannelPost.fromJson(
+      _call({'op': 'post_channel', 'text': text}) as Map<String, dynamic>,
+    );
+    notifyListeners();
+    return p;
+  }
+
+  /// Make the channel key on this device; returns its public half.
+  String createChannelKey() {
+    final k = _call({'op': 'create_channel_key'}) as String;
+    notifyListeners();
+    return k;
+  }
+
+  /// Install the creator's channel key (64 hex digits) on this device.
+  void importChannelKey(String key) {
+    _call({'op': 'import_channel_key', 'key': key});
+    notifyListeners();
+  }
 
   /// Send a call signal now. False when the contact cannot be reached.
   bool sendSignal(String peer, String data) =>
@@ -275,6 +372,11 @@ class VerseCore extends ChangeNotifier {
         _signals.add((e['peer'] as String, e['data'] as String));
       case 'status':
         _statuses.add((e['id'] as int, MessageStatus.parse(e['status'] as String)));
+      case 'contact' || 'group':
+        notifyListeners();
+      case 'channel_post':
+        _posts.add(ChannelPost.fromJson(e['post'] as Map<String, dynamic>));
+        notifyListeners();
       case 'net':
         net = NetState(
           connected: e['connected'] as int,

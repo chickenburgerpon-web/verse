@@ -4,8 +4,13 @@ import '../src/core.dart';
 import '../src/models.dart';
 import '../theme.dart';
 import 'add_contact.dart';
+import 'channel.dart';
 import 'chat.dart';
+import 'common.dart';
+import 'group_chat.dart';
 import 'my_code.dart';
+import 'new_group.dart';
+import 'profile.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key, required this.core});
@@ -22,11 +27,59 @@ class _HomeScreenState extends State<HomeScreen> {
     widget.core.startTransports();
   }
 
+  void _newChat() {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.person_add),
+              title: const Text('Добавить контакт'),
+              onTap: () {
+                Navigator.pop(ctx);
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => AddContactScreen(core: widget.core)),
+                );
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.group_add),
+              title: const Text('Новая группа'),
+              onTap: () {
+                Navigator.pop(ctx);
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => NewGroupScreen(core: widget.core)),
+                );
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final core = widget.core;
+    final me = core.me();
     final contacts = core.contacts();
+    final groups = core.groups();
+    final posts = core.channelHistory(limit: 1);
     final nearby = core.nearby;
+    // Chats with the newest message first.
+    final chats = <(DateTime, Widget)>[
+      for (final c in contacts)
+        (
+          c.last?.at ?? DateTime.fromMillisecondsSinceEpoch(0),
+          _ContactTile(core: core, contact: c, online: nearby.contains(c.id)),
+        ),
+      for (final g in groups)
+        (g.last?.at ?? DateTime.fromMillisecondsSinceEpoch(0), _GroupTile(core: core, group: g)),
+    ]..sort((a, b) => b.$1.compareTo(a.$1));
     return Scaffold(
       appBar: AppBar(
         title: const Wordmark(height: 26),
@@ -39,41 +92,63 @@ class _HomeScreenState extends State<HomeScreen> {
               MaterialPageRoute(builder: (_) => MyCodeScreen(core: core)),
             ),
           ),
+          Padding(
+            padding: const EdgeInsets.only(right: 8),
+            child: InkWell(
+              customBorder: const CircleBorder(),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => ProfileScreen(core: core)),
+              ),
+              child: Tooltip(
+                message: 'Профиль',
+                child: VerseAvatar(name: me.name ?? '', image: me.avatar, radius: 16),
+              ),
+            ),
+          ),
         ],
       ),
       body: Column(
         children: [
           _BluetoothBanner(core: core, nearbyCount: core.nearbyLocal.length),
           Expanded(
-            child: contacts.isEmpty
-                ? const Center(
-                    child: Padding(
-                      padding: EdgeInsets.all(32),
-                      child: Text(
-                        'Контактов пока нет.\n\nОткройте «Мой QR-код» на одном телефоне '
-                        'и отсканируйте его кнопкой «+» на другом. Потом наоборот.',
-                        textAlign: TextAlign.center,
-                      ),
-                    ),
-                  )
-                : ListView.builder(
-                    itemCount: contacts.length,
-                    itemBuilder: (context, i) => _ContactTile(
-                      core: core,
-                      contact: contacts[i],
-                      online: nearby.contains(contacts[i].id),
+            child: ListView(
+              children: [
+                ListTile(
+                  leading: const VerseAvatar(name: 'V', icon: Icons.campaign),
+                  title: const Text(channelName, style: TextStyle(fontWeight: FontWeight.w700)),
+                  subtitle: Text(
+                    posts.isEmpty ? 'Новости и обновления Verse' : posts.last.text,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: posts.isEmpty ? null : Text(shortTime(posts.last.at)),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => ChannelScreen(core: core)),
+                  ),
+                ),
+                const Divider(height: 1),
+                if (chats.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.all(32),
+                    child: Text(
+                      'Чатов пока нет.\n\nПокажите «Мой QR-код» собеседнику или отсканируйте '
+                      'его код кнопкой «+». Когда один из вас напишет, второй сразу увидит '
+                      'чат у себя.',
+                      textAlign: TextAlign.center,
                     ),
                   ),
+                for (final c in chats) c.$2,
+              ],
+            ),
           ),
         ],
       ),
       floatingActionButton: FloatingActionButton(
-        tooltip: 'Добавить контакт',
-        onPressed: () => Navigator.push(
-          context,
-          MaterialPageRoute(builder: (_) => AddContactScreen(core: core)),
-        ),
-        child: const Icon(Icons.person_add),
+        tooltip: 'Новый чат',
+        onPressed: _newChat,
+        child: const Icon(Icons.edit),
       ),
     );
   }
@@ -148,26 +223,59 @@ class _ContactTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final last = contact.last;
     return ListTile(
       leading: Badge(
         isLabelVisible: online,
         backgroundColor: Theme.of(context).colorScheme.onSurface,
         smallSize: 12,
-        child: CircleAvatar(
-          backgroundColor: Theme.of(context).colorScheme.surfaceContainerHighest,
-          foregroundColor: Theme.of(context).colorScheme.onSurface,
-          child: Text(
-            contact.name.characters.first.toUpperCase(),
-            style: const TextStyle(fontWeight: FontWeight.w900),
-          ),
-        ),
+        child: VerseAvatar(name: contact.name, image: contact.avatar),
       ),
       title: Text(contact.name),
-      subtitle: Text(online ? 'рядом' : 'не рядом'),
+      subtitle: Text(
+        contact.request
+            ? 'Новый запрос: ${last?.text ?? ''}'
+            : last == null
+            ? (online ? 'на связи' : 'нет сообщений')
+            : '${last.outgoing ? 'Вы: ' : ''}${last.text}',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: contact.request ? const TextStyle(fontWeight: FontWeight.w700) : null,
+      ),
+      trailing: last == null ? null : Text(shortTime(last.at)),
       onTap: () => Navigator.push(
         context,
         MaterialPageRoute(
           builder: (_) => ChatScreen(core: core, contact: contact),
+        ),
+      ),
+    );
+  }
+}
+
+class _GroupTile extends StatelessWidget {
+  const _GroupTile({required this.core, required this.group});
+  final VerseCore core;
+  final Group group;
+
+  @override
+  Widget build(BuildContext context) {
+    final last = group.last;
+    return ListTile(
+      leading: VerseAvatar(name: group.name, icon: Icons.group),
+      title: Text(group.name),
+      subtitle: Text(
+        last == null
+            ? 'участников: ${group.members.length}'
+            : '${last.outgoing ? 'Вы' : group.nameOf(last.peer)}: ${last.text}',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      trailing: last == null ? null : Text(shortTime(last.at)),
+      onTap: () => Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => GroupChatScreen(core: core, groupId: group.id),
         ),
       ),
     );
