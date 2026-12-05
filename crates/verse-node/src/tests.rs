@@ -383,3 +383,69 @@ fn mesh_loop_delivers_once() {
     m.pump(T0);
     assert_eq!(received(&mut m.nodes[2]), vec!["один раз"]);
 }
+
+fn signals(n: &mut Node) -> Vec<(PublicIdentity, String)> {
+    events(n)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Signal { peer, data } => Some((peer, data)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn call_signals_go_both_ways_and_are_not_stored() {
+    let mut net = Net::new();
+    net.befriend();
+    net.connect(185, T0);
+    events(&mut net.a);
+    events(&mut net.b);
+    let (ia, ib) = (net.a.identity(), net.b.identity());
+
+    assert!(net.a.send_signal(&ib, r#"{"t":"offer"}"#, T0).unwrap());
+    net.pump(T0);
+    assert_eq!(
+        signals(&mut net.b),
+        vec![(ia, r#"{"t":"offer"}"#.to_string())]
+    );
+    assert!(net.b.send_signal(&ia, r#"{"t":"answer"}"#, T0).unwrap());
+    net.pump(T0);
+    assert_eq!(
+        signals(&mut net.a),
+        vec![(ib, r#"{"t":"answer"}"#.to_string())]
+    );
+
+    // Nothing in the chat history and nothing queued for retry.
+    assert!(net.a.store().messages(&ib, None, 10).unwrap().is_empty());
+    assert!(net.b.store().messages(&ia, None, 10).unwrap().is_empty());
+    net.a.tick(T0 + RETRY_MS * 2).unwrap();
+    net.pump(T0 + RETRY_MS * 2);
+    assert!(signals(&mut net.b).is_empty());
+}
+
+#[test]
+fn call_signal_to_unreachable_contact_reports_false() {
+    let mut net = Net::new();
+    net.befriend();
+    let ib = net.b.identity();
+    assert!(!net.a.send_signal(&ib, "x", T0).unwrap());
+    let big = "x".repeat(MAX_SIGNAL + 1);
+    assert!(matches!(
+        net.a.send_signal(&ib, &big, T0),
+        Err(NodeError::TooLong)
+    ));
+}
+
+#[test]
+fn call_signal_hops_through_a_stranger() {
+    let mut m = Mesh::new(3);
+    m.befriend(0, 2);
+    m.connect(0, 1, T0);
+    m.connect(1, 2, T0);
+    let to = m.nodes[2].identity();
+    assert!(m.nodes[0].send_signal(&to, "ice", T0).unwrap());
+    m.pump(T0);
+    assert_eq!(signals(&mut m.nodes[2]).len(), 1);
+    assert!(signals(&mut m.nodes[1]).is_empty());
+}
