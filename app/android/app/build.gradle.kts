@@ -16,13 +16,6 @@ plugins {
 
 android {
     namespace = "app.verse.verse_app"
-
-    // Release builds run "lint vital" over every plugin too, and the lint in
-    // this AGP crashes on image_picker_android's sources (NoSuchMethodError in
-    // JavaDocParser). Lint is a developer check, not part of the APK.
-    lint {
-        checkReleaseBuilds = false
-    }
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
