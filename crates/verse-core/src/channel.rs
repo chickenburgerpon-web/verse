@@ -80,6 +80,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn built_in_channel_key_is_a_valid_public_key() {
+        assert!(ed25519_dalek::VerifyingKey::from_bytes(&CHANNEL_KEY).is_ok());
+    }
+
+    #[test]
     fn only_the_owner_can_post() {
         let owner = Identity::generate();
         let key = owner.public().sign;
