@@ -145,6 +145,7 @@ class ChatMessage {
     required this.at,
     required this.status,
     this.group,
+    this.file,
   });
   factory ChatMessage.fromJson(Map<String, dynamic> j) => ChatMessage(
     id: j['id'] as int,
@@ -154,6 +155,7 @@ class ChatMessage {
     at: DateTime.fromMillisecondsSinceEpoch(j['at'] as int),
     status: MessageStatus.parse(j['status'] as String),
     group: j['group'] as String?,
+    file: j['file'] == null ? null : FileInfo.fromJson(j['file'] as Map<String, dynamic>),
   );
 
   final int id;
@@ -167,4 +169,73 @@ class ChatMessage {
 
   /// Group id for group messages.
   final String? group;
+
+  /// Attached file (photo, video, document), if this is a file message.
+  final FileInfo? file;
+
+  /// One line for the chat list.
+  String get preview {
+    final f = file;
+    if (f == null) return text;
+    if (f.isImage) return '📷 Фото';
+    if (f.isVideo) return '🎬 Видео';
+    return '📎 ${f.name}';
+  }
 }
+
+enum FileState {
+  transferring,
+  complete,
+  failed;
+
+  static FileState parse(String s) =>
+      FileState.values.firstWhere((v) => v.name == s, orElse: () => FileState.transferring);
+}
+
+class FileInfo {
+  FileInfo({
+    required this.id,
+    required this.name,
+    required this.mime,
+    required this.size,
+    required this.path,
+    required this.done,
+    required this.total,
+    required this.state,
+    this.thumb,
+  });
+  factory FileInfo.fromJson(Map<String, dynamic> j) => FileInfo(
+    id: j['id'] as String,
+    name: j['name'] as String,
+    mime: j['mime'] as String,
+    size: j['size'] as int,
+    path: j['path'] as String,
+    thumb: _bytes(j['thumb']),
+    done: j['done'] as int,
+    total: j['total'] as int,
+    state: FileState.parse(j['state'] as String),
+  );
+
+  final String id;
+  final String name;
+  final String mime;
+  final int size;
+
+  /// Where the file is (or will be, once it has fully arrived).
+  final String path;
+
+  /// Small JPEG preview from the sender.
+  final Uint8List? thumb;
+
+  /// Pieces sent (confirmed) or received so far, of [total].
+  int done;
+  final int total;
+  FileState state;
+
+  bool get isImage => mime.startsWith('image/');
+  bool get isVideo => mime.startsWith('video/');
+  double get progress => total == 0 ? 1 : done / total;
+}
+
+/// Progress of a file: (message id, done, total, state).
+typedef FileProgress = (int, int, int, FileState);

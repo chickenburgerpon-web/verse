@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../src/core.dart';
 import '../src/models.dart';
 import 'common.dart';
+import 'files.dart';
 import 'new_group.dart';
 
 class GroupChatScreen extends StatefulWidget {
@@ -21,6 +22,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
   late List<ChatMessage> _messages;
   late final StreamSubscription<ChatMessage> _incoming;
   late final StreamSubscription<(int, MessageStatus)> _statusSub;
+  late final StreamSubscription<FileProgress> _fileSub;
 
   @override
   void initState() {
@@ -35,7 +37,28 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
         if (m.id == id) setState(() => m.status = status);
       }
     });
+    _fileSub = widget.core.files.listen((p) {
+      final (id, done, _, state) = p;
+      for (final m in _messages) {
+        final f = m.file;
+        if (m.id == id && f != null) {
+          setState(() {
+            f.done = done;
+            f.state = state;
+          });
+        }
+      }
+    });
   }
+
+  void _attach() => attachAndSend(
+    context,
+    widget.core,
+    group: widget.groupId,
+    onSent: () {
+      if (mounted) setState(() => _messages = widget.core.groupHistory(widget.groupId));
+    },
+  );
 
   void _send() {
     final text = _input.text.trim();
@@ -165,7 +188,12 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
                   },
                 ),
               ),
-              Composer(controller: _input, onSend: _send, hint: 'Сообщение в группу'),
+              Composer(
+                controller: _input,
+                onSend: _send,
+                onAttach: _attach,
+                hint: 'Сообщение в группу',
+              ),
             ],
           ),
         );
@@ -177,6 +205,7 @@ class _GroupChatScreenState extends State<GroupChatScreen> {
   void dispose() {
     _incoming.cancel();
     _statusSub.cancel();
+    _fileSub.cancel();
     _input.dispose();
     super.dispose();
   }

@@ -30,6 +30,7 @@ class VerseCore extends ChangeNotifier {
   final _statuses = StreamController<(int, MessageStatus)>.broadcast();
   final _posts = StreamController<ChannelPost>.broadcast();
   final _signals = StreamController<(String, String)>.broadcast();
+  final _files = StreamController<FileProgress>.broadcast();
 
   /// Peers connected right now, by link id.
   final Map<int, String> _linkPeers = {};
@@ -58,6 +59,9 @@ class VerseCore extends ChangeNotifier {
 
   /// Status changes of our own messages: (message id, new status).
   Stream<(int, MessageStatus)> get statuses => _statuses.stream;
+
+  /// Files moving: (message id, pieces done, total, state).
+  Stream<FileProgress> get files => _files.stream;
 
   /// Live call signals from contacts: (peer id, JSON text).
   Stream<(String, String)> get signals => _signals.stream;
@@ -177,6 +181,30 @@ class VerseCore extends ChangeNotifier {
 
   int sendText(String peer, String text) {
     final id = _call({'op': 'send_text', 'peer': peer, 'text': text}) as int;
+    notifyListeners();
+    return id;
+  }
+
+  /// Send a file to a contact ([peer]) or a group ([group]). [path] must be
+  /// a temporary copy: the core moves it into its own folder.
+  int sendFile({
+    String? peer,
+    String? group,
+    required String path,
+    required String name,
+    required String mime,
+    Uint8List? thumb,
+  }) {
+    final id = _call({
+      'op': 'send_file',
+      'peer': peer,
+      'group': group,
+      'path': path,
+      'name': name,
+      'mime': mime,
+      'thumb': thumb == null ? null : base64Encode(thumb),
+      'take': true,
+    }) as int;
     notifyListeners();
     return id;
   }
@@ -372,6 +400,13 @@ class VerseCore extends ChangeNotifier {
         _signals.add((e['peer'] as String, e['data'] as String));
       case 'status':
         _statuses.add((e['id'] as int, MessageStatus.parse(e['status'] as String)));
+      case 'file':
+        _files.add((
+          e['message'] as int,
+          e['done'] as int,
+          e['total'] as int,
+          FileState.parse(e['state'] as String),
+        ));
       case 'contact' || 'group':
         notifyListeners();
       case 'channel_post':

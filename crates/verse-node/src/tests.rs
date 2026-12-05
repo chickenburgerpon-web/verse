@@ -621,3 +621,208 @@ fn call_signal_hops_through_a_stranger() {
     assert_eq!(signals(&mut m.nodes[2]).len(), 1);
     assert!(signals(&mut m.nodes[1]).is_empty());
 }
+
+// ---- files ---------------------------------------------------------------
+
+fn file_bytes(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i * 31 % 251) as u8).collect()
+}
+
+fn with_files(n: &mut Node, dir: &tempfile::TempDir, name: &str) {
+    n.set_files_dir(dir.path().join(name));
+}
+
+fn write_src(dir: &tempfile::TempDir, name: &str, data: &[u8]) -> std::path::PathBuf {
+    let p = dir.path().join(name);
+    std::fs::write(&p, data).unwrap();
+    p
+}
+
+#[test]
+fn file_goes_through_in_pieces_and_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut net = Net::new();
+    net.befriend();
+    with_files(&mut net.a, &dir, "a");
+    with_files(&mut net.b, &dir, "b");
+    // More chunks than the window, and a short last one.
+    let data = file_bytes(FILE_CHUNK * (FILE_WINDOW as usize + 5) + 123);
+    let src = write_src(&dir, "видео.mp4", &data);
+    let to = net.b.identity();
+    net.connect(244, T0);
+    events(&mut net.a);
+    events(&mut net.b);
+    let mid = net
+        .a
+        .send_file(
+            FileTarget::Contact(to),
+            OutgoingFile {
+                path: src,
+                mime: "video/mp4".into(),
+                thumb: Some(vec![1, 2, 3]),
+                ..Default::default()
+            },
+            T0,
+        )
+        .unwrap();
+    net.pump(T0);
+
+    let got = net.b.store().messages(&net.a.identity(), None, 10).unwrap();
+    assert_eq!(got.len(), 1);
+    let f = net.b.store().file(&got[0].file.unwrap()).unwrap().unwrap();
+    assert_eq!(f.state, FileState::Complete);
+    assert_eq!(
+        (f.name.as_str(), f.mime.as_str()),
+        ("видео.mp4", "video/mp4")
+    );
+    assert_eq!(f.thumb.as_deref(), Some(&[1u8, 2, 3][..]));
+    assert_eq!(std::fs::read(&f.path).unwrap(), data);
+    assert!(!std::path::Path::new(&format!("{}.part", f.path)).exists());
+    let ev = events(&mut net.b);
+    assert!(ev
+        .iter()
+        .any(|e| matches!(e, Event::MessageReceived(m) if m.file.is_some())));
+    assert!(ev.iter().any(|e| matches!(e,
+        Event::FileProgress { done, total, state: FileState::Complete, .. } if done == total)));
+
+    let mine = net.a.store().message(mid).unwrap().unwrap();
+    assert_eq!(mine.status, MessageStatus::Delivered);
+    let fa = net.a.store().file(&mine.file.unwrap()).unwrap().unwrap();
+    assert_eq!(fa.done, fa.chunks);
+    // Nothing left in the queue.
+    assert!(net.a.store().queued_packets(None, T0).unwrap().is_empty());
+}
+
+#[test]
+fn file_waits_for_the_contact_and_respects_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut net = Net::new();
+    net.befriend();
+    with_files(&mut net.a, &dir, "a");
+    with_files(&mut net.b, &dir, "b");
+    let data = file_bytes(FILE_CHUNK * (2 * FILE_WINDOW as usize) + 1);
+    let src = write_src(&dir, "doc.pdf", &data);
+    let to = net.b.identity();
+    net.a
+        .send_file(
+            FileTarget::Contact(to),
+            OutgoingFile {
+                path: src.clone(),
+                mime: "application/pdf".into(),
+                ..Default::default()
+            },
+            T0,
+        )
+        .unwrap();
+    // Offline: only our profile and the offer are queued, no chunks yet.
+    assert_eq!(net.a.store().queued_packets(None, T0).unwrap().len(), 2);
+    // The original can go away: Verse keeps its own copy.
+    std::fs::remove_file(&src).unwrap();
+    net.connect(244, T0 + 1000);
+    let m = net.b.store().messages(&net.a.identity(), None, 1).unwrap();
+    let f = net.b.store().file(&m[0].file.unwrap()).unwrap().unwrap();
+    assert_eq!(std::fs::read(&f.path).unwrap(), data);
+}
+
+#[test]
+fn corrupted_file_is_marked_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut net = Net::new();
+    net.befriend();
+    with_files(&mut net.a, &dir, "a");
+    with_files(&mut net.b, &dir, "b");
+    let data = file_bytes(FILE_CHUNK * 3);
+    let src = write_src(&dir, "x.bin", &data);
+    let to = net.b.identity();
+    net.connect(244, T0);
+    let mid = net
+        .a
+        .send_file(
+            FileTarget::Contact(to),
+            OutgoingFile {
+                path: src,
+                ..Default::default()
+            },
+            T0,
+        )
+        .unwrap();
+    // Change the sender's copy after the hash was taken.
+    let fid = net.a.store().message(mid).unwrap().unwrap().file.unwrap();
+    let path = net.a.store().file(&fid).unwrap().unwrap().path;
+    std::fs::write(
+        &path,
+        file_bytes(FILE_CHUNK * 3)
+            .iter()
+            .map(|b| !b)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    net.pump(T0);
+    let m = net.b.store().messages(&net.a.identity(), None, 1).unwrap();
+    let f = net.b.store().file(&m[0].file.unwrap()).unwrap().unwrap();
+    assert_eq!(f.state, FileState::Failed);
+    assert!(!std::path::Path::new(&f.path).exists());
+}
+
+#[test]
+fn group_file_reaches_every_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut m = Mesh::new(3);
+    for (i, n) in ["Миша", "Оля", "Петя"].iter().enumerate() {
+        m.nodes[i].set_name(n, T0).unwrap();
+        m.nodes[i].set_files_dir(dir.path().join(i.to_string()));
+    }
+    m.befriend(0, 1);
+    m.befriend(0, 2);
+    m.connect(0, 1, T0);
+    m.connect(0, 2, T0);
+    let ids: Vec<_> = m.nodes.iter().map(|n| n.identity()).collect();
+    let g = m.nodes[0]
+        .create_group("Друзья", &[ids[1], ids[2]], T0)
+        .unwrap();
+    m.pump(T0);
+    let data = file_bytes(FILE_CHUNK * 2 + 7);
+    let src = write_src(&dir, "photo.jpg", &data);
+    m.nodes[0]
+        .send_file(
+            FileTarget::Group(g.id),
+            OutgoingFile {
+                path: src,
+                mime: "image/jpeg".into(),
+                ..Default::default()
+            },
+            T0,
+        )
+        .unwrap();
+    m.pump(T0);
+    for n in &m.nodes[1..3] {
+        let msgs = n.store().group_messages(&g.id, None, 10).unwrap();
+        let fm = msgs.iter().find(|x| x.file.is_some()).unwrap();
+        assert_eq!(fm.peer, ids[0]);
+        let f = n.store().file(&fm.file.unwrap()).unwrap().unwrap();
+        assert_eq!(std::fs::read(&f.path).unwrap(), data);
+    }
+    // Leaving the group deletes its files here.
+    let msgs = m.nodes[1].store().group_messages(&g.id, None, 10).unwrap();
+    let fm = msgs.iter().find(|x| x.file.is_some()).unwrap();
+    let path = m.nodes[1]
+        .store()
+        .file(&fm.file.unwrap())
+        .unwrap()
+        .unwrap()
+        .path;
+    m.nodes[1].leave_group(&g.id, T0).unwrap();
+    assert!(!std::path::Path::new(&path).exists());
+}
+
+#[test]
+fn file_names_are_made_safe() {
+    assert_eq!(safe_file_name("../../etc/passwd"), "passwd");
+    assert_eq!(safe_file_name("C:\\Users\\a\\фото.jpg"), "фото.jpg");
+    assert_eq!(safe_file_name("a<b>:c?.txt"), "a_b__c_.txt");
+    assert_eq!(safe_file_name(".."), "file");
+    assert_eq!(safe_file_name(""), "file");
+    let long = format!("{}.mp4", "я".repeat(200));
+    let s = safe_file_name(&long);
+    assert!(s.len() <= 120 && s.ends_with(".mp4"));
+}

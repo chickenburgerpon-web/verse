@@ -15,7 +15,7 @@
 //! 4. fragments that fit one Bluetooth write.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -26,9 +26,15 @@ use verse_core::{
     ContactCard, Fragmenter, Handshake, Identity, Packet, PublicIdentity, Reassembler, Seed,
     Session, SignedPost, CHANNEL_KEY, MAILBOX_PERIOD_MS,
 };
+pub use verse_store::FileState;
 use verse_store::{
     ChannelPost, Contact, ContactState, Group, Message, MessageStatus, Profile, Store, StoreError,
     StoreKey,
+};
+
+mod files;
+pub use files::{
+    safe_file_name, FileTarget, OutgoingFile, FILE_CHUNK, FILE_WINDOW, MAX_FILE, MAX_THUMB,
 };
 
 /// How long a queued packet is kept and retried.
@@ -85,6 +91,8 @@ pub enum NodeError {
     WrongChannelKey,
     #[error("only the creator can post to the update channel")]
     NotChannelOwner,
+    #[error("cannot read or write the file")]
+    File,
 }
 
 pub type Result<T> = std::result::Result<T, NodeError>;
@@ -118,6 +126,14 @@ pub enum Event {
     Signal {
         peer: PublicIdentity,
         data: String,
+    },
+    /// A file moved on: `done` of `total` pieces sent (confirmed) or
+    /// received.
+    FileProgress {
+        message: i64,
+        done: u32,
+        total: u32,
+        state: FileState,
     },
 }
 
@@ -166,6 +182,23 @@ enum Inner {
     GroupLeave {
         id: [u8; 16],
     },
+    /// A file (to a contact, or to a group if `group` is set); its pieces
+    /// follow once we confirm this.
+    FileOffer {
+        id: [u8; 16],
+        group: Option<[u8; 16]>,
+        name: String,
+        mime: String,
+        size: u64,
+        hash: [u8; 32],
+        thumb: Vec<u8>,
+        sent_at: i64,
+    },
+    FileChunk {
+        id: [u8; 16],
+        index: u32,
+        data: Vec<u8>,
+    },
 }
 
 /// Body of an `Announce` packet sent to each new neighbour.
@@ -203,12 +236,17 @@ pub struct Node {
     last_sent: HashMap<[u8; 16], i64>,
     outputs: VecDeque<Output>,
     events: VecDeque<Event>,
+    files_dir: Option<PathBuf>,
 }
 
 impl Node {
     /// Open (or create) the node's encrypted database.
     pub fn open(path: impl AsRef<Path>, key: &StoreKey, now: i64) -> Result<Self> {
-        Self::with_store(Store::open(path, key)?, now)
+        let path = path.as_ref();
+        let mut node = Self::with_store(Store::open(path, key)?, now)?;
+        let dir = path.parent().unwrap_or(Path::new("."));
+        node.files_dir = Some(dir.join("verse-files"));
+        Ok(node)
     }
 
     pub fn open_in_memory(key: &StoreKey, now: i64) -> Result<Self> {
@@ -229,6 +267,7 @@ impl Node {
             last_sent: HashMap::new(),
             outputs: VecDeque::new(),
             events: VecDeque::new(),
+            files_dir: None,
         })
     }
 
@@ -432,7 +471,7 @@ impl Node {
             }
         }
         self.store.remove_group(id)?;
-        Ok(())
+        self.clean_files()
     }
 
     /// Write to a group. Every member gets their own encrypted copy.
@@ -872,7 +911,7 @@ impl Node {
             return Ok(());
         };
         match inner {
-            Inner::Receipt { packet_id } => return self.on_receipt(&peer, packet_id),
+            Inner::Receipt { packet_id } => return self.on_receipt(&peer, packet_id, now),
             // Live call signals are not queued, so they need no receipt.
             Inner::Signal { data } => {
                 self.events.push_back(Event::Signal { peer, data });
@@ -925,6 +964,23 @@ impl Node {
                     }
                 }
             }
+            Inner::FileOffer {
+                id,
+                group,
+                name,
+                mime,
+                size,
+                hash,
+                thumb,
+                ..
+            } => {
+                self.on_file_offer(
+                    &peer, &packet.id, id, group, &name, mime, size, hash, thumb, now,
+                )?;
+            }
+            Inner::FileChunk { id, index, data } => {
+                self.on_file_chunk(&peer, id, index, data)?;
+            }
             Inner::GroupLeave { id } => {
                 if let Some(mut g) = self.store.group(&id)? {
                     // If the owner leaves, the rest can still talk; the
@@ -945,7 +1001,10 @@ impl Node {
         Ok(())
     }
 
-    fn on_receipt(&mut self, peer: &PublicIdentity, packet_id: [u8; 16]) -> Result<()> {
+    fn on_receipt(&mut self, peer: &PublicIdentity, packet_id: [u8; 16], now: i64) -> Result<()> {
+        if self.on_file_receipt(peer, packet_id, now)? {
+            return Ok(());
+        }
         if let Some(m) = self.store.message_by_packet(&packet_id)? {
             let ours = m.outgoing && (m.peer == *peer || m.group.is_some());
             if ours && m.status != MessageStatus::Delivered {
@@ -1038,6 +1097,7 @@ impl Node {
             // We were removed from the group.
             if old.is_some() {
                 self.store.remove_group(&id)?;
+                self.clean_files()?;
                 self.events.push_back(Event::GroupUpdated(id));
             }
             return Ok(());

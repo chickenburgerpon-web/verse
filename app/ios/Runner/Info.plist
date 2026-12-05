@@ -9,7 +9,7 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Verse находит устройства в той же Wi‑Fi сети и передаёт им сообщения напрямую.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Чтобы выбрать фото профиля.</string>
+	<string>Чтобы выбрать фото профиля и отправлять фото и видео в чатах.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Verse использует микрофон для звонков.</string>
 	<key>NSCameraUsageDescription</key>

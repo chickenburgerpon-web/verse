@@ -234,10 +234,10 @@ class _ContactTile extends StatelessWidget {
       title: Text(contact.name),
       subtitle: Text(
         contact.request
-            ? 'Новый запрос: ${last?.text ?? ''}'
+            ? 'Новый запрос: ${last?.preview ?? ''}'
             : last == null
             ? (online ? 'на связи' : 'нет сообщений')
-            : '${last.outgoing ? 'Вы: ' : ''}${last.text}',
+            : '${last.outgoing ? 'Вы: ' : ''}${last.preview}',
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: contact.request ? const TextStyle(fontWeight: FontWeight.w700) : null,
@@ -267,7 +267,7 @@ class _GroupTile extends StatelessWidget {
       subtitle: Text(
         last == null
             ? 'участников: ${group.members.length}'
-            : '${last.outgoing ? 'Вы' : group.nameOf(last.peer)}: ${last.text}',
+            : '${last.outgoing ? 'Вы' : group.nameOf(last.peer)}: ${last.preview}',
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
       ),

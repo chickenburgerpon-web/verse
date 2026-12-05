@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use verse_core::{Identity, Packet, PrekeyBundle, PublicIdentity, Ratchet, Seed, SignedPrekey};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -149,6 +149,65 @@ pub struct Message {
     pub packet_id: Option<[u8; 16]>,
     /// Set for group messages; `peer` is then the author.
     pub group: Option<[u8; 16]>,
+    /// Set when the message is a file (photo, video, document).
+    pub file: Option<[u8; 16]>,
+}
+
+/// Where a file transfer stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileState {
+    /// Still arriving (incoming) or being sent (outgoing).
+    #[default]
+    Transferring = 0,
+    /// The whole file is on this device and its hash matched.
+    Complete = 1,
+    /// Hash mismatch, disk error or the file vanished.
+    Failed = 2,
+}
+
+impl FileState {
+    fn from_i64(v: i64) -> Result<Self> {
+        Ok(match v {
+            0 => Self::Transferring,
+            1 => Self::Complete,
+            2 => Self::Failed,
+            _ => return Err(StoreError::Corrupt),
+        })
+    }
+}
+
+/// A file attached to a message. The bytes live on disk at `path`; for an
+/// incoming file that is still arriving they are in `path` + ".part".
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileRecord {
+    pub id: [u8; 16],
+    pub message_id: i64,
+    pub outgoing: bool,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    pub chunks: u32,
+    pub hash: [u8; 32],
+    pub path: String,
+    /// Small JPEG preview made by the sender, if any.
+    pub thumb: Option<Vec<u8>>,
+    /// Incoming: one bit per chunk we already have.
+    pub have: Vec<u8>,
+    /// Chunks received (incoming) or confirmed by the furthest recipient
+    /// (outgoing).
+    pub done: u32,
+    pub state: FileState,
+}
+
+/// Progress of sending one file to one recipient.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileSend {
+    /// The recipient confirmed the offer, so chunks may follow.
+    pub offered: bool,
+    /// Next chunk to send.
+    pub next: u32,
+    /// Chunks the recipient confirmed.
+    pub acked: u32,
 }
 
 fn identity_bytes(p: &PublicIdentity) -> Vec<u8> {
@@ -294,6 +353,41 @@ impl Store {
                      text TEXT NOT NULL,
                      packet BLOB NOT NULL);
                  PRAGMA user_version = 4;
+                 COMMIT;",
+            )?;
+        }
+        if version < 5 {
+            // Files, photos and videos.
+            self.conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE messages ADD COLUMN file_id BLOB;
+                 CREATE TABLE files (
+                     id BLOB PRIMARY KEY,
+                     message_id INTEGER NOT NULL,
+                     outgoing INTEGER NOT NULL,
+                     name TEXT NOT NULL,
+                     mime TEXT NOT NULL,
+                     size INTEGER NOT NULL,
+                     chunks INTEGER NOT NULL,
+                     hash BLOB NOT NULL,
+                     path TEXT NOT NULL,
+                     thumb BLOB,
+                     have BLOB NOT NULL,
+                     done INTEGER NOT NULL,
+                     state INTEGER NOT NULL);
+                 CREATE TABLE file_sends (
+                     file_id BLOB NOT NULL,
+                     peer BLOB NOT NULL,
+                     offered INTEGER NOT NULL,
+                     next INTEGER NOT NULL,
+                     acked INTEGER NOT NULL,
+                     PRIMARY KEY (file_id, peer));
+                 CREATE TABLE file_packets (
+                     packet_id BLOB PRIMARY KEY,
+                     file_id BLOB NOT NULL,
+                     peer BLOB NOT NULL,
+                     idx INTEGER NOT NULL);
+                 PRAGMA user_version = 5;
                  COMMIT;",
             )?;
         }
@@ -774,6 +868,226 @@ impl Store {
         rows.next().transpose()?.map(message_from_raw).transpose()
     }
 
+    /// Attach file `file` to message `id`.
+    pub fn set_message_file(&self, id: i64, file: &[u8; 16]) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET file_id = ?2 WHERE id = ?1",
+            params![id, file.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    // ---- files ----------------------------------------------------------
+
+    /// Insert or replace a file record.
+    pub fn save_file(&self, f: &FileRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO files (id, message_id, outgoing, name, mime, size, chunks, \
+             hash, path, thumb, have, done, state) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                f.id.as_slice(),
+                f.message_id,
+                f.outgoing,
+                f.name,
+                f.mime,
+                f.size as i64,
+                f.chunks,
+                f.hash.as_slice(),
+                f.path,
+                f.thumb,
+                f.have,
+                f.done,
+                f.state as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn file(&self, id: &[u8; 16]) -> Result<Option<FileRecord>> {
+        type Raw = (
+            i64,
+            bool,
+            String,
+            String,
+            i64,
+            u32,
+            Vec<u8>,
+            String,
+            Option<Vec<u8>>,
+            Vec<u8>,
+            u32,
+            i64,
+        );
+        let row: Option<Raw> = self
+            .conn
+            .query_row(
+                "SELECT message_id, outgoing, name, mime, size, chunks, hash, path, thumb, \
+                 have, done, state FROM files WHERE id = ?1",
+                [id.as_slice()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            message_id,
+            outgoing,
+            name,
+            mime,
+            size,
+            chunks,
+            hash,
+            path,
+            thumb,
+            have,
+            done,
+            state,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        Ok(Some(FileRecord {
+            id: *id,
+            message_id,
+            outgoing,
+            name,
+            mime,
+            size: size as u64,
+            chunks,
+            hash: hash
+                .as_slice()
+                .try_into()
+                .map_err(|_| StoreError::Corrupt)?,
+            path,
+            thumb,
+            have,
+            done,
+            state: FileState::from_i64(state)?,
+        }))
+    }
+
+    pub fn file_send(&self, file: &[u8; 16], peer: &PublicIdentity) -> Result<Option<FileSend>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT offered, next, acked FROM file_sends WHERE file_id = ?1 AND peer = ?2",
+                params![file.as_slice(), identity_bytes(peer)],
+                |r| {
+                    Ok(FileSend {
+                        offered: r.get(0)?,
+                        next: r.get(1)?,
+                        acked: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn save_file_send(
+        &self,
+        file: &[u8; 16],
+        peer: &PublicIdentity,
+        s: &FileSend,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO file_sends (file_id, peer, offered, next, acked) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                file.as_slice(),
+                identity_bytes(peer),
+                s.offered,
+                s.next,
+                s.acked
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Remember that packet `packet_id` carries chunk `idx` of `file` (or
+    /// its offer, `idx` = -1) for `peer`.
+    pub fn add_file_packet(
+        &self,
+        packet_id: &[u8; 16],
+        file: &[u8; 16],
+        peer: &PublicIdentity,
+        idx: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO file_packets (packet_id, file_id, peer, idx) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                packet_id.as_slice(),
+                file.as_slice(),
+                identity_bytes(peer),
+                idx
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Take the file packet `packet_id` out of the list: (file, peer, idx).
+    pub fn take_file_packet(
+        &self,
+        packet_id: &[u8; 16],
+    ) -> Result<Option<([u8; 16], PublicIdentity, i64)>> {
+        let row: Option<(Vec<u8>, Vec<u8>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT file_id, peer, idx FROM file_packets WHERE packet_id = ?1",
+                [packet_id.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((file, peer, idx)) = row else {
+            return Ok(None);
+        };
+        self.conn.execute(
+            "DELETE FROM file_packets WHERE packet_id = ?1",
+            [packet_id.as_slice()],
+        )?;
+        let file = file
+            .as_slice()
+            .try_into()
+            .map_err(|_| StoreError::Corrupt)?;
+        Ok(Some((file, identity_from(&peer)?, idx)))
+    }
+
+    /// Forget files whose message is gone (removed chat or group) and
+    /// return their paths, so the caller can delete them from disk.
+    pub fn take_orphan_files(&self) -> Result<Vec<String>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let paths = {
+            let mut stmt = tx.prepare(
+                "SELECT path FROM files WHERE message_id NOT IN (SELECT id FROM messages)",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.execute_batch(
+            "DELETE FROM file_sends WHERE file_id IN \
+                 (SELECT id FROM files WHERE message_id NOT IN (SELECT id FROM messages));
+             DELETE FROM file_packets WHERE file_id IN \
+                 (SELECT id FROM files WHERE message_id NOT IN (SELECT id FROM messages));
+             DELETE FROM files WHERE message_id NOT IN (SELECT id FROM messages);",
+        )?;
+        tx.commit()?;
+        Ok(paths)
+    }
+
     pub fn set_message_status(&self, id: i64, status: MessageStatus) -> Result<()> {
         self.conn.execute(
             "UPDATE messages SET status = ?2 WHERE id = ?1",
@@ -1048,7 +1362,7 @@ impl Store {
     }
 }
 
-const MESSAGE_COLUMNS: &str = "id, peer, outgoing, body, at, status, packet_id, group_id";
+const MESSAGE_COLUMNS: &str = "id, peer, outgoing, body, at, status, packet_id, group_id, file_id";
 
 type RawMessage = (
     i64,
@@ -1057,6 +1371,7 @@ type RawMessage = (
     Vec<u8>,
     i64,
     i64,
+    Option<Vec<u8>>,
     Option<Vec<u8>>,
     Option<Vec<u8>>,
 );
@@ -1071,11 +1386,12 @@ fn raw_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawMessage> {
         r.get(5)?,
         r.get(6)?,
         r.get(7)?,
+        r.get(8)?,
     ))
 }
 
 fn message_from_raw(
-    (id, peer, outgoing, body, at, status, packet_id, group): RawMessage,
+    (id, peer, outgoing, body, at, status, packet_id, group, file): RawMessage,
 ) -> Result<Message> {
     Ok(Message {
         id,
@@ -1089,6 +1405,9 @@ fn message_from_raw(
             .transpose()?,
         group: group
             .map(|g| g.as_slice().try_into().map_err(|_| StoreError::Corrupt))
+            .transpose()?,
+        file: file
+            .map(|f| f.as_slice().try_into().map_err(|_| StoreError::Corrupt))
             .transpose()?,
     })
 }
