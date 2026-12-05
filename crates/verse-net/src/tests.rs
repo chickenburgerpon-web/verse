@@ -161,5 +161,7 @@ fn contact_who_comes_online_later_is_found_soon() {
     boris.want(vec![anna_box]);
     std::thread::sleep(Duration::from_secs(6));
     anna.announce(vec![anna_box]);
-    wait(&boris, 45, |e| matches!(e, NetEvent::LinkUp { .. }).then_some(()));
+    wait(&boris, 45, |e| {
+        matches!(e, NetEvent::LinkUp { .. }).then_some(())
+    });
 }
