@@ -285,8 +285,8 @@ fn group_chat_between_three() {
         .create_group("Друзья", &[ids[1], ids[2]], T0)
         .unwrap();
     m.pump(T0);
-    for i in 1..3 {
-        let got = m.nodes[i].store().group(&g.id).unwrap().unwrap();
+    for n in &m.nodes[1..3] {
+        let got = n.store().group(&g.id).unwrap().unwrap();
         assert_eq!(got.name, "Друзья");
         assert_eq!(got.members.len(), 3);
         assert_eq!(got.owner, ids[0]);
