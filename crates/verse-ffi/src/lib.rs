@@ -138,6 +138,8 @@ enum Request {
     ImportChannelKey {
         key: String,
     },
+    /// Make a channel key on this device; returns its public half, hex.
+    CreateChannelKey,
     AddContact {
         card: String,
     },
@@ -344,6 +346,7 @@ impl Api {
                     "avatar": p.avatar.as_ref().map(|a| B64.encode(a)),
                     "card": self.node.my_card()?,
                     "channel_owner": self.node.is_channel_owner()?,
+                    "channel_key": self.node.channel_public()?.map(hex::encode),
                 })
             }
             Request::SetName { name } => {
@@ -418,6 +421,7 @@ impl Api {
                 Value::Array(list.iter().map(post_json).collect())
             }
             Request::PostChannel { text } => post_json(&self.node.post_to_channel(&text, now)?),
+            Request::CreateChannelKey => json!(hex::encode(self.node.create_channel_key()?)),
             Request::ImportChannelKey { key } => {
                 let seed: [u8; 32] = hex::decode(key.trim())
                     .ok()
@@ -849,6 +853,10 @@ mod tests {
         assert_eq!(me["about"], "Создатель Verse");
         assert_eq!(me["avatar"], B64.encode([1u8, 2, 3]));
         assert_eq!(me["channel_owner"], false);
+        let made = call(&mut a, json!({"op": "create_channel_key"}))["ok"].clone();
+        assert_eq!(made.as_str().unwrap().len(), 64);
+        let me = call(&mut a, json!({"op": "me"}))["ok"].clone();
+        assert_eq!(me["channel_key"], made);
         assert_eq!(call(&mut a, json!({"op": "groups"}))["ok"], json!([]));
         assert_eq!(
             call(&mut a, json!({"op": "channel_posts"}))["ok"],

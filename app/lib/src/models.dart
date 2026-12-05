@@ -21,6 +21,7 @@ class Me {
     required this.avatar,
     required this.card,
     required this.channelOwner,
+    this.channelKey,
   });
   factory Me.fromJson(Map<String, dynamic> j) => Me(
     id: j['id'] as String,
@@ -43,6 +44,9 @@ class Me {
 
   /// This device holds the key of the update channel.
   final bool channelOwner;
+
+  /// Public half of a channel key made on this device, if any.
+  final String? channelKey;
 }
 
 class Contact {

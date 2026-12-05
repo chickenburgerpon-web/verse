@@ -243,6 +243,13 @@ class VerseCore extends ChangeNotifier {
     return p;
   }
 
+  /// Make the channel key on this device; returns its public half.
+  String createChannelKey() {
+    final k = _call({'op': 'create_channel_key'}) as String;
+    notifyListeners();
+    return k;
+  }
+
   /// Install the creator's channel key (64 hex digits) on this device.
   void importChannelKey(String key) {
     _call({'op': 'import_channel_key', 'key': key});

@@ -504,7 +504,27 @@ impl Node {
 
     /// Whether this device holds the update channel's secret key.
     pub fn is_channel_owner(&self) -> Result<bool> {
-        Ok(self.store.channel_seed()?.is_some())
+        Ok(self.channel_public()? == Some(self.channel_key))
+    }
+
+    /// Public half of the channel key stored on this device, if any.
+    pub fn channel_public(&self) -> Result<Option<[u8; 32]>> {
+        Ok(self
+            .store
+            .channel_seed()?
+            .map(|s| Identity::from_seed(s).public().sign))
+    }
+
+    /// Make a new channel key on this device (the secret never leaves it)
+    /// and return its public half, to be built into the app as the
+    /// channel's key. Until then this device cannot post.
+    pub fn create_channel_key(&mut self) -> Result<[u8; 32]> {
+        if let Some(existing) = self.channel_public()? {
+            return Ok(existing);
+        }
+        let id = Identity::generate();
+        self.store.set_channel_seed(Some(id.seed()))?;
+        Ok(id.public().sign)
     }
 
     /// Install the channel's secret key on the creator's device.
@@ -519,10 +539,10 @@ impl Node {
 
     /// Publish a post. It spreads to everyone through the mesh.
     pub fn post_to_channel(&mut self, text: &str, now: i64) -> Result<ChannelPost> {
-        let seed = self
-            .store
-            .channel_seed()?
-            .ok_or(NodeError::NotChannelOwner)?;
+        if !self.is_channel_owner()? {
+            return Err(NodeError::NotChannelOwner);
+        }
+        let seed = self.store.channel_seed()?.expect("checked above");
         let owner = Identity::from_seed(seed);
         let seq = self.store.channel_head()? + 1;
         let signed = SignedPost::new(&owner, seq, now, text.trim())?;

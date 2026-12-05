@@ -1,5 +1,5 @@
-import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../src/avatar.dart';
@@ -44,37 +44,42 @@ class _ProfileScreenState extends State<ProfileScreen> {
     }
   }
 
+  /// The creator makes the channel key here. The secret part stays on this
+  /// phone; the public part goes into the next app version.
   Future<void> _creatorKey() async {
-    final ctrl = TextEditingController();
-    final key = await showDialog<String>(
+    final key = widget.core.me().channelKey ?? widget.core.createChannelKey();
+    if (!mounted) return;
+    await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Ключ канала обновлений'),
-        content: TextField(
-          controller: ctrl,
-          decoration: const InputDecoration(hintText: '64 символа'),
-          autocorrect: false,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Ключ создан на этом телефоне, секретная часть никуда не уходит. '
+              'Отправьте строку ниже в чат проекта: её встроят в следующую версию, '
+              'и после обновления вы сможете писать в канал.',
+            ),
+            const SizedBox(height: 12),
+            SelectableText(key, style: const TextStyle(fontFamily: 'monospace')),
+          ],
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
           TextButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text),
-            child: const Text('Сохранить'),
+            onPressed: () {
+              Clipboard.setData(ClipboardData(text: key));
+              Navigator.pop(ctx);
+              ScaffoldMessenger.of(context)
+                  .showSnackBar(const SnackBar(content: Text('Скопировано')));
+            },
+            child: const Text('Скопировать'),
           ),
         ],
       ),
     );
-    ctrl.dispose();
-    if (key == null || !mounted) return;
-    try {
-      widget.core.importChannelKey(key);
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Готово: теперь вы можете писать в канал обновлений')),
-      );
-      setState(() {});
-    } on VerseException catch (e) {
-      showError(context, e);
-    }
+    if (mounted) setState(() {});
   }
 
   @override
@@ -149,7 +154,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
               alignment: Alignment.centerLeft,
               child: TextButton(
                 onPressed: _creatorKey,
-                child: const Text('Я создатель Verse: ввести ключ канала'),
+                child: Text(
+                  widget.core.me().channelKey == null
+                      ? 'Я создатель Verse: создать ключ канала'
+                      : 'Ключ канала создан, ждёт обновления приложения',
+                ),
               ),
             ),
         ],

@@ -352,6 +352,14 @@ fn channel_posts_spread_and_only_owner_can_post() {
         .import_channel_key(*owner.seed().as_bytes())
         .unwrap();
     assert!(m.nodes[0].is_channel_owner().unwrap());
+    // A key made on a device works once the app is built with its public half.
+    let made = m.nodes[3].create_channel_key().unwrap();
+    assert_eq!(m.nodes[3].create_channel_key().unwrap(), made);
+    assert!(!m.nodes[3].is_channel_owner().unwrap());
+    assert!(m.nodes[3].post_to_channel("рано", T0).is_err());
+    m.nodes[3].set_channel_key(made);
+    assert!(m.nodes[3].is_channel_owner().unwrap());
+    m.nodes[3].set_channel_key(key);
     // Posted while alone; nobody is connected yet.
     m.nodes[0].post_to_channel("Версия 0.2", T0).unwrap();
     // A chain of strangers 0-1-2: the post floods along it.
