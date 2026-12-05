@@ -8,6 +8,8 @@
 	<string>Verse передаёт сообщения напрямую на телефоны рядом по Bluetooth, без интернета.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Verse находит устройства в той же Wi‑Fi сети и передаёт им сообщения напрямую.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Verse использует микрофон для звонков.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Камера нужна, чтобы сканировать QR-код нового контакта.</string>
 	<key>CFBundleDevelopmentRegion</key>
@@ -57,6 +59,7 @@
 	<array>
 		<string>bluetooth-central</string>
 		<string>bluetooth-peripheral</string>
+		<string>audio</string>
 	</array>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>

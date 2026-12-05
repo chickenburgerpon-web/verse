@@ -35,6 +35,31 @@ class MainActivity : FlutterActivity() {
         MethodChannel(messenger, "verse/ble").setMethodCallHandler { call, result ->
             if (call.method == "start") startWithPermissions(call, result) else ble.onMethodCall(call, result)
         }
+        // Calls: a foreground service so Android keeps the microphone and the
+        // screen capture running while Verse is in the background.
+        MethodChannel(messenger, "verse/call").setMethodCallHandler { call, result ->
+            when (call.method) {
+                "start" -> {
+                    if (Build.VERSION.SDK_INT >= 33 &&
+                        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        // Only for the "call in progress" notification; the call works without it.
+                        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFY)
+                    }
+                    try {
+                        CallService.start(applicationContext, call.argument<Boolean>("screen") == true)
+                        result.success(null)
+                    } catch (e: Exception) {
+                        result.error("service", e.message, null)
+                    }
+                }
+                "stop" -> {
+                    CallService.stop(applicationContext)
+                    result.success(null)
+                }
+                else -> result.notImplemented()
+            }
+        }
         // Wi-Fi: Android drops broadcast packets unless we hold this lock.
         MethodChannel(messenger, "verse/lan").setMethodCallHandler { call, result ->
             when (call.method) {
@@ -86,5 +111,6 @@ class MainActivity : FlutterActivity() {
 
     companion object {
         private const val REQUEST_BLE = 42
+        private const val REQUEST_NOTIFY = 43
     }
 }

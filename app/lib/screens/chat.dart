@@ -2,6 +2,9 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import 'call.dart';
+
+import '../src/call.dart';
 import '../src/core.dart';
 import '../src/models.dart';
 
@@ -48,6 +51,18 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  void _call() {
+    final calls = CallManager.instance;
+    if (calls == null) return;
+    final call = calls.start(widget.contact.id);
+    if (call == null) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Сначала завершите текущий звонок')));
+      return;
+    }
+    openCallScreen(call, calls, widget.contact.name);
+  }
+
   void _showSafetyNumber() {
     showDialog<void>(
       context: context,
@@ -68,9 +83,7 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
           ],
         ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Закрыть')),
-        ],
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Закрыть'))],
       ),
     );
   }
@@ -97,6 +110,7 @@ class _ChatScreenState extends State<ChatScreen> {
           },
         ),
         actions: [
+          IconButton(tooltip: 'Позвонить', icon: const Icon(Icons.call_outlined), onPressed: _call),
           IconButton(
             tooltip: 'Код безопасности',
             icon: const Icon(Icons.verified_user_outlined),
@@ -201,8 +215,11 @@ class _Bubble extends StatelessWidget {
             Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(time,
-                    style: Theme.of(context).textTheme.labelSmall?.copyWith(color: fg.withValues(alpha: 0.6))),
+                Text(
+                  time,
+                  style: Theme.of(context).textTheme.labelSmall
+                      ?.copyWith(color: fg.withValues(alpha: 0.6)),
+                ),
                 if (icon != null) ...[
                   const SizedBox(width: 4),
                   Icon(icon, size: 14, color: fg.withValues(alpha: 0.7)),

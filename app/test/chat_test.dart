@@ -29,6 +29,12 @@ void main() {
     expect((await got.timeout(const Duration(seconds: 5))).text, 'привет');
     await delivered.timeout(const Duration(seconds: 5));
     expect(b.history(a.me().id).single.text, 'привет');
+
+    // Call signals arrive as they are and stay out of the chat.
+    final signal = b.signals.first;
+    expect(a.sendSignal(b.me().id, '{"t":"offer","id":"1"}'), isTrue);
+    expect(await signal.timeout(const Duration(seconds: 5)), (a.me().id, '{"t":"offer","id":"1"}'));
+    expect(b.history(a.me().id), hasLength(1));
     a.dispose();
     b.dispose();
     dir.deleteSync(recursive: true);

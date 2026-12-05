@@ -28,6 +28,7 @@ class VerseCore extends ChangeNotifier {
 
   final _messages = StreamController<ChatMessage>.broadcast();
   final _statuses = StreamController<(int, MessageStatus)>.broadcast();
+  final _signals = StreamController<(String, String)>.broadcast();
 
   /// Peers connected right now, by link id.
   final Map<int, String> _linkPeers = {};
@@ -53,6 +54,9 @@ class VerseCore extends ChangeNotifier {
 
   /// Status changes of our own messages: (message id, new status).
   Stream<(int, MessageStatus)> get statuses => _statuses.stream;
+
+  /// Live call signals from contacts: (peer id, JSON text).
+  Stream<(String, String)> get signals => _signals.stream;
 
   Set<String> get nearby => _linkPeers.values.toSet();
 
@@ -159,6 +163,10 @@ class VerseCore extends ChangeNotifier {
   int sendText(String peer, String text) =>
       _call({'op': 'send_text', 'peer': peer, 'text': text}) as int;
 
+  /// Send a call signal now. False when the contact cannot be reached.
+  bool sendSignal(String peer, String data) =>
+      _call({'op': 'send_signal', 'peer': peer, 'data': data}) as bool;
+
   // ---- transports ------------------------------------------------------
 
   /// Starts every transport (again, for those that failed before).
@@ -263,6 +271,8 @@ class VerseCore extends ChangeNotifier {
       case 'message':
         _messages.add(ChatMessage.fromJson(e['message'] as Map<String, dynamic>));
         notifyListeners();
+      case 'signal':
+        _signals.add((e['peer'] as String, e['data'] as String));
       case 'status':
         _statuses.add((e['id'] as int, MessageStatus.parse(e['status'] as String)));
       case 'net':
