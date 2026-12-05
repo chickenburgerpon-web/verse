@@ -26,6 +26,8 @@ pub enum Kind {
     Ack,
     /// Presence announcement on the local mesh.
     Announce,
+    /// Signed post of the update channel, spread to everyone.
+    Channel,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

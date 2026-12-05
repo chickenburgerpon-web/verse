@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use verse_core::{safety_number, PublicIdentity, MAILBOX_PERIOD_MS};
 use verse_net::{Net, NetEvent};
 use verse_node::{Event, Node, NodeError};
-use verse_store::{Contact, Message, MessageStatus, StoreKey};
+use verse_store::{ChannelPost, Contact, ContactState, Group, Message, MessageStatus, StoreKey};
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -68,7 +68,25 @@ fn message_json(m: &Message) -> Value {
         "text": String::from_utf8_lossy(&m.body),
         "at": m.at,
         "status": status_str(m.status),
+        "group": m.group.map(hex::encode),
     })
+}
+
+fn post_json(p: &ChannelPost) -> Value {
+    json!({ "seq": p.seq, "at": p.at, "text": p.text })
+}
+
+fn parse_group(s: &str) -> Result<[u8; 16], String> {
+    hex::decode(s)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| "bad group id".to_string())
+}
+
+fn avatar_from(v: Option<String>) -> Result<Option<Vec<u8>>, String> {
+    v.filter(|s| !s.is_empty())
+        .map(|s| B64.decode(s).map_err(|_| "bad picture".to_string()))
+        .transpose()
 }
 
 #[derive(Deserialize)]
@@ -77,6 +95,48 @@ enum Request {
     Me,
     SetName {
         name: String,
+    },
+    /// Name, "about me" and picture (base64 JPEG, or null to remove it).
+    SetProfile {
+        name: String,
+        #[serde(default)]
+        about: String,
+        avatar: Option<String>,
+    },
+    AcceptContact {
+        peer: String,
+    },
+    Groups,
+    CreateGroup {
+        name: String,
+        members: Vec<String>,
+    },
+    AddGroupMembers {
+        group: String,
+        members: Vec<String>,
+    },
+    LeaveGroup {
+        group: String,
+    },
+    GroupMessages {
+        group: String,
+        before: Option<i64>,
+        limit: Option<u32>,
+    },
+    SendGroupText {
+        group: String,
+        text: String,
+    },
+    ChannelPosts {
+        before: Option<u64>,
+        limit: Option<u32>,
+    },
+    PostChannel {
+        text: String,
+    },
+    /// The creator's secret channel key, hex.
+    ImportChannelKey {
+        key: String,
     },
     AddContact {
         card: String,
@@ -228,29 +288,143 @@ impl Api {
         Ok(())
     }
 
-    fn contact_json(&self, c: &Contact) -> Value {
-        json!({
+    fn contact_json(&self, c: &Contact) -> Result<Value, ApiError> {
+        let last = self.node.store().last_message(&c.identity)?;
+        Ok(json!({
             "id": peer_hex(&c.identity),
             "name": c.name,
+            "about": c.about,
+            "avatar": c.avatar.as_ref().map(|a| B64.encode(a)),
+            "request": c.state == ContactState::Request,
             "added_at": c.added_at,
             "safety_number": safety_number(&self.node.identity(), &c.identity),
-        })
+            "last": last.as_ref().map(message_json),
+        }))
+    }
+
+    fn group_json(&self, g: &Group) -> Result<Value, ApiError> {
+        let store = self.node.store();
+        let me = self.node.identity();
+        let mut members = Vec::new();
+        for m in &g.members {
+            let name = if *m == me {
+                store.profile_name()?.unwrap_or_default()
+            } else {
+                store.contact(m)?.map(|c| c.name).unwrap_or_default()
+            };
+            members.push(json!({ "id": peer_hex(m), "name": name }));
+        }
+        let last = store.last_group_message(&g.id)?;
+        Ok(json!({
+            "id": hex::encode(g.id),
+            "name": g.name,
+            "owner": peer_hex(&g.owner),
+            "mine": g.owner == me,
+            "members": members,
+            "created_at": g.created_at,
+            "last": last.as_ref().map(message_json),
+        }))
+    }
+
+    fn peers(list: &[String]) -> Result<Vec<PublicIdentity>, ApiError> {
+        Ok(list
+            .iter()
+            .map(|p| parse_peer(p))
+            .collect::<Result<Vec<_>, _>>()?)
     }
 
     fn handle(&mut self, req: Request, now: i64) -> Result<Value, ApiError> {
         Ok(match req {
-            Request::Me => json!({
-                "id": peer_hex(&self.node.identity()),
-                "name": self.node.store().profile_name()?,
-                "card": self.node.my_card()?,
-            }),
+            Request::Me => {
+                let p = self.node.profile()?;
+                json!({
+                    "id": peer_hex(&self.node.identity()),
+                    "name": self.node.store().profile_name()?,
+                    "about": p.about,
+                    "avatar": p.avatar.as_ref().map(|a| B64.encode(a)),
+                    "card": self.node.my_card()?,
+                    "channel_owner": self.node.is_channel_owner()?,
+                })
+            }
             Request::SetName { name } => {
-                self.node.set_name(&name)?;
+                self.node.set_name(&name, now)?;
+                Value::Null
+            }
+            Request::SetProfile {
+                name,
+                about,
+                avatar,
+            } => {
+                self.node
+                    .set_profile(&name, &about, avatar_from(avatar)?, now)?;
                 Value::Null
             }
             Request::AddContact { card } => {
                 let c = self.node.add_contact(&card, now)?;
-                self.contact_json(&c)
+                self.contact_json(&c)?
+            }
+            Request::AcceptContact { peer } => {
+                self.node.accept_contact(&parse_peer(&peer)?)?;
+                Value::Null
+            }
+            Request::Groups => {
+                let list = self.node.store().groups()?;
+                Value::Array(
+                    list.iter()
+                        .map(|g| self.group_json(g))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+            Request::CreateGroup { name, members } => {
+                let g = self
+                    .node
+                    .create_group(&name, &Self::peers(&members)?, now)?;
+                self.group_json(&g)?
+            }
+            Request::AddGroupMembers { group, members } => {
+                let g = self.node.add_group_members(
+                    &parse_group(&group)?,
+                    &Self::peers(&members)?,
+                    now,
+                )?;
+                self.group_json(&g)?
+            }
+            Request::LeaveGroup { group } => {
+                self.node.leave_group(&parse_group(&group)?, now)?;
+                Value::Null
+            }
+            Request::GroupMessages {
+                group,
+                before,
+                limit,
+            } => {
+                let list = self.node.store().group_messages(
+                    &parse_group(&group)?,
+                    before,
+                    limit.unwrap_or(50).min(500),
+                )?;
+                Value::Array(list.iter().map(message_json).collect())
+            }
+            Request::SendGroupText { group, text } => {
+                json!(self
+                    .node
+                    .send_group_text(&parse_group(&group)?, &text, now)?)
+            }
+            Request::ChannelPosts { before, limit } => {
+                let list = self
+                    .node
+                    .store()
+                    .channel_posts(before, limit.unwrap_or(50).min(500))?;
+                Value::Array(list.iter().map(post_json).collect())
+            }
+            Request::PostChannel { text } => post_json(&self.node.post_to_channel(&text, now)?),
+            Request::ImportChannelKey { key } => {
+                let seed: [u8; 32] = hex::decode(key.trim())
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(|| ApiError("key must be 64 hex digits".into()))?;
+                self.node.import_channel_key(seed)?;
+                Value::Null
             }
             Request::RemoveContact { peer } => {
                 self.node.store().remove_contact(&parse_peer(&peer)?)?;
@@ -258,7 +432,12 @@ impl Api {
             }
             Request::Contacts => {
                 let list = self.node.store().contacts()?;
-                Value::Array(list.iter().map(|c| self.contact_json(c)).collect())
+                Value::Array(
+                    list.iter()
+                        .filter(|c| c.state != ContactState::Hidden)
+                        .map(|c| self.contact_json(c))
+                        .collect::<Result<_, _>>()?,
+                )
             }
             Request::Messages {
                 peer,
@@ -361,6 +540,9 @@ fn event_json(e: &Event) -> Value {
         Event::MessageStatus { id, status } => json!({
             "type": "status", "id": id, "status": status_str(*status),
         }),
+        Event::ContactUpdated(p) => json!({ "type": "contact", "peer": peer_hex(p) }),
+        Event::GroupUpdated(g) => json!({ "type": "group", "group": hex::encode(g) }),
+        Event::ChannelPost(p) => json!({ "type": "channel_post", "post": post_json(p) }),
     }
 }
 
@@ -638,6 +820,40 @@ mod tests {
             .any(|e| e["type"] == "status" && e["status"] == "delivered"));
         let hist = call(&mut b, json!({"op": "messages", "peer": ma["id"]}));
         assert_eq!(hist["ok"][0]["text"], "привет");
+    }
+
+    #[test]
+    fn profile_is_kept_and_channel_needs_the_real_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "33".repeat(32);
+        let path = dir.path().join("p.db");
+        {
+            let mut a = Api::open(&path, &key).unwrap();
+            let r = call(
+                &mut a,
+                json!({"op": "set_profile", "name": "Миша", "about": "Создатель Verse",
+                       "avatar": B64.encode([1u8, 2, 3])}),
+            );
+            assert!(r["error"].is_null(), "{r}");
+            let r = call(
+                &mut a,
+                json!({"op": "import_channel_key", "key": "00".repeat(32)}),
+            );
+            assert!(r["error"].is_string());
+            let r = call(&mut a, json!({"op": "post_channel", "text": "x"}));
+            assert!(r["error"].is_string());
+        }
+        let mut a = Api::open(&path, &key).unwrap();
+        let me = call(&mut a, json!({"op": "me"}))["ok"].clone();
+        assert_eq!(me["name"], "Миша");
+        assert_eq!(me["about"], "Создатель Verse");
+        assert_eq!(me["avatar"], B64.encode([1u8, 2, 3]));
+        assert_eq!(me["channel_owner"], false);
+        assert_eq!(call(&mut a, json!({"op": "groups"}))["ok"], json!([]));
+        assert_eq!(
+            call(&mut a, json!({"op": "channel_posts"}))["ok"],
+            json!([])
+        );
     }
 
     #[test]
