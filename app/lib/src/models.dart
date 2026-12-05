@@ -239,3 +239,37 @@ class FileInfo {
 
 /// Progress of a file: (message id, done, total, state).
 typedef FileProgress = (int, int, int, FileState);
+
+/// The card of a phone held right next to ours (touch to exchange).
+class TouchCard {
+  TouchCard({
+    required this.link,
+    required this.peer,
+    required this.name,
+    this.about = '',
+    this.avatar,
+    this.accept = false,
+    this.isContact = false,
+  });
+  factory TouchCard.fromJson(Map<String, dynamic> j) => TouchCard(
+    link: j['link'] as int,
+    peer: j['peer'] as String,
+    name: j['name'] as String,
+    about: (j['about'] as String?) ?? '',
+    avatar: _bytes(j['avatar']),
+    accept: (j['accept'] as bool?) ?? false,
+    isContact: (j['is_contact'] as bool?) ?? false,
+  );
+
+  final int link;
+  final String peer;
+  final String name;
+  final String about;
+  final Uint8List? avatar;
+
+  /// They already agreed to exchange contacts.
+  final bool accept;
+
+  /// They are in our contacts already.
+  final bool isContact;
+}

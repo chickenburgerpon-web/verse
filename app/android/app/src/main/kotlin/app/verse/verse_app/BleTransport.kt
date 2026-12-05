@@ -60,6 +60,8 @@ class BleTransport(private val context: Context) :
         private const val ATT_OVERHEAD = 3
         /** Don't reconnect to the same address more often than this. */
         private const val RECONNECT_BACKOFF_MS = 5_000L
+        /** How often signal strength is read while proximity is on. */
+        private const val RSSI_EVERY_MS = 400L
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -171,11 +173,58 @@ class BleTransport(private val context: Context) :
                 }
                 result.success(null)
             }
+            "proximity" -> {
+                setProximity(call.argument<Boolean>("on") == true)
+                result.success(null)
+            }
             "disconnect" -> {
                 links[call.argument<Int>("link")!!]?.let { drop(it) }
                 result.success(null)
             }
             else -> result.notImplemented()
+        }
+    }
+
+    // ---- proximity (touch to exchange contacts) -----------------------------
+
+    private var proximity = false
+
+    /**
+     * While on (the app is in the foreground), report the signal strength of
+     * every connected neighbour a few times a second. Phones held back to
+     * back read about -30 dBm; a metre apart, -60 or weaker.
+     */
+    private fun setProximity(on: Boolean) {
+        if (on == proximity) return
+        proximity = on
+        main.removeCallbacks(rssiTick)
+        if (on) main.post(rssiTick)
+    }
+
+    private val rssiTick = object : Runnable {
+        override fun run() {
+            if (!proximity) return
+            for (l in centralByAddress.values) {
+                // Only when idle: an RSSI read holds the GATT queue briefly.
+                if (l.up && !l.busy && l.queue.isEmpty()) {
+                    try {
+                        l.gatt.readRemoteRssi()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "rssi: $e")
+                    }
+                }
+            }
+            main.postDelayed(this, RSSI_EVERY_MS)
+        }
+    }
+
+    private fun emitRssi(address: String, rssi: Int) {
+        if (!proximity) return
+        centralByAddress[address]?.takeIf { it.up }?.let {
+            emit(mapOf("type" to "rssi", "link" to it.id, "rssi" to rssi))
+        }
+        peripheralByAddress[address]?.let {
+            emit(mapOf("type" to "rssi", "link" to it.id, "rssi" to rssi))
         }
     }
 
@@ -219,6 +268,7 @@ class BleTransport(private val context: Context) :
 
     private fun stop() {
         running = false
+        setProximity(false)
         stopRadio()
         if (receiverRegistered) {
             context.unregisterReceiver(stateReceiver)
@@ -363,11 +413,19 @@ class BleTransport(private val context: Context) :
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            main.post { maybeConnect(result.device) }
+            main.post {
+                emitRssi(result.device.address, result.rssi)
+                maybeConnect(result.device)
+            }
         }
 
         override fun onBatchScanResults(results: MutableList<ScanResult>) {
-            main.post { results.forEach { maybeConnect(it.device) } }
+            main.post {
+                results.forEach {
+                    emitRssi(it.device.address, it.rssi)
+                    maybeConnect(it.device)
+                }
+            }
         }
 
         override fun onScanFailed(errorCode: Int) {
@@ -461,6 +519,11 @@ class BleTransport(private val context: Context) :
                         "mtu" to link.mtu - ATT_OVERHEAD, "initiator" to true))
                 }
             }
+        }
+
+        override fun onReadRemoteRssi(gatt: BluetoothGatt, rssi: Int, status: Int) {
+            if (status != BluetoothGatt.GATT_SUCCESS) return
+            main.post { emitRssi(gatt.device.address, rssi) }
         }
 
         override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {

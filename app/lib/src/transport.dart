@@ -36,6 +36,13 @@ class LinkMtu extends LinkEvent {
   final int mtu;
 }
 
+/// Signal strength of a link in dBm, while proximity is on (Bluetooth).
+class LinkRssi extends LinkEvent {
+  LinkRssi(this.link, this.rssi);
+  final int link;
+  final int rssi;
+}
+
 class LinkDown extends LinkEvent {
   LinkDown(this.link);
   final int link;

@@ -87,6 +87,9 @@ final class BleTransport: NSObject, FlutterStreamHandler {
         pump(link)
       }
       result(nil)
+    case "proximity":
+      setProximity((args?["on"] as? Bool) ?? false)
+      result(nil)
     case "disconnect":
       if let id = args?["link"] as? Int, let link = links[id] { drop(link) }
       result(nil)
@@ -124,7 +127,27 @@ final class BleTransport: NSObject, FlutterStreamHandler {
     }
   }
 
+  // MARK: Proximity (touch to exchange contacts)
+
+  private var rssiTimer: Timer?
+
+  /// While on (the app is in the foreground), report the signal strength of
+  /// every connected neighbour a few times a second. Phones held back to
+  /// back read about -30 dBm; a metre apart, -60 or weaker.
+  private func setProximity(_ on: Bool) {
+    rssiTimer?.invalidate()
+    rssiTimer = nil
+    guard on else { return }
+    rssiTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+      guard let self else { return }
+      for link in self.links.values where link.up {
+        if let p = link.peripheral, p.state == .connected { p.readRSSI() }
+      }
+    }
+  }
+
   private func stop() {
+    setProximity(false)
     running = false
     central?.stopScan()
     peripheralManager?.stopAdvertising()
@@ -281,6 +304,13 @@ extension BleTransport: CBCentralManagerDelegate, CBPeripheralDelegate {
                   error: Error?) {
     guard let link = byPeripheral[peripheral.identifier], let value = characteristic.value else { return }
     emit(["type": "data", "link": link.id, "data": FlutterStandardTypedData(bytes: value)])
+  }
+
+  func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+    guard error == nil, rssiTimer != nil, let link = byPeripheral[peripheral.identifier] else { return }
+    // 127 means "not available".
+    let v = RSSI.intValue
+    if v < 0 { emit(["type": "rssi", "link": link.id, "rssi": v]) }
   }
 
   func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic,

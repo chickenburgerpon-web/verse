@@ -36,6 +36,13 @@ class MyCodeScreen extends StatelessWidget {
             'его чат сразу появится у вас, сканировать в ответ не обязательно.',
             textAlign: TextAlign.center,
           ),
+          const SizedBox(height: 12),
+          const Text(
+            'Ещё быстрее: откройте Verse на обоих телефонах и приложите их '
+            'друг к другу. Вверху появится карточка собеседника.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: Colors.white70),
+          ),
           const SizedBox(height: 16),
           OutlinedButton.icon(
             icon: const Icon(Icons.copy),
