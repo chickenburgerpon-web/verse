@@ -1,6 +1,17 @@
 use super::*;
 
+/// An unreachable peer: a node with no other bootstrap would fall back to
+/// the public DHT, and on CI (which has internet) the test would then run
+/// against thousands of real nodes instead of our three.
+const NOWHERE: &str =
+    "/ip4/127.0.0.1/tcp/9/p2p/12D3KooWD3eckifWpRn9wQpMG9R9hX3sD158z7EqHWmweQAJU5SA";
+
 fn local(server: bool, bootstrap: Vec<Multiaddr>) -> Net {
+    let bootstrap = if bootstrap.is_empty() {
+        vec![NOWHERE.parse().unwrap()]
+    } else {
+        bootstrap
+    };
     Net::start(Config {
         listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
         bootstrap,
@@ -21,7 +32,14 @@ fn wait<T>(net: &Net, secs: u64, mut f: impl FnMut(NetEvent) -> Option<T>) -> T 
             }
         }
     }
-    panic!("timed out");
+    let i = net.info();
+    panic!(
+        "timed out; connected {} relays {} external {:?}\n{}",
+        i.connected,
+        i.relays,
+        i.external,
+        i.log.join("\n")
+    );
 }
 
 fn addr_of(net: &Net) -> Multiaddr {
@@ -146,4 +164,22 @@ fn understands_rsa_peers() {
         let a: Multiaddr = a.parse().unwrap();
         assert!(matches!(a.iter().last(), Some(Protocol::P2p(_))));
     }
+}
+
+#[test]
+fn contact_who_comes_online_later_is_found_soon() {
+    // Boris looks first and misses; Anna announces afterwards. The retry
+    // backoff must find her well before the 90 s full lookup interval.
+    let hub = local(true, vec![]);
+    let hub_addr = addr_of(&hub);
+    let anna = local(true, vec![hub_addr.clone()]);
+    let boris = local(true, vec![hub_addr]);
+    let anna_box = [5u8; 16];
+    std::thread::sleep(Duration::from_secs(2));
+    boris.want(vec![anna_box]);
+    std::thread::sleep(Duration::from_secs(6));
+    anna.announce(vec![anna_box]);
+    wait(&boris, 45, |e| {
+        matches!(e, NetEvent::LinkUp { .. }).then_some(())
+    });
 }

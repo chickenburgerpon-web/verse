@@ -42,8 +42,11 @@ pub const LINK_PROTOCOL: StreamProtocol = StreamProtocol::new("/verse/link/1");
 pub const MAX_FRAME: usize = 1 << 20;
 /// Relay hop protocol: peers that speak it can relay for us.
 const RELAY_HOP: &str = "/libp2p/circuit/relay/0.2.0/hop";
-/// How often we look a missing contact up again.
+/// How often we look a missing contact up again, at most. Right after a
+/// miss we retry sooner (10 s, 20 s, 40 s…): the contact may have just
+/// come online and announced itself.
 const LOOKUP_EVERY: Duration = Duration::from_secs(90);
+const LOOKUP_FIRST_RETRY: Duration = Duration::from_secs(10);
 /// How often we announce our mailbox keys again.
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(30 * 60);
 /// Relay reservations we try to hold.
@@ -321,6 +324,11 @@ struct Worker {
     announced_at: Option<Instant>,
     announce_dirty: bool,
     wants: HashMap<RecordKey, Option<Instant>>,
+    /// Lookups in a row that found nobody, per key (for the retry backoff).
+    misses: HashMap<RecordKey, u32>,
+    /// Our last announcement went out while we knew no peers, so it reached
+    /// nobody: repeat it once we are connected.
+    announced_alone: bool,
     lookups: HashMap<kad::QueryId, RecordKey>,
     found: HashMap<RecordKey, PeerId>,
     relays: HashSet<PeerId>,
@@ -468,6 +476,8 @@ impl Worker {
             announced_at: None,
             announce_dirty: false,
             wants: HashMap::new(),
+            misses: HashMap::new(),
+            announced_alone: false,
             lookups: HashMap::new(),
             found: HashMap::new(),
             relays: HashSet::new(),
@@ -598,11 +608,14 @@ impl Worker {
         {
             self.join_dht();
         }
+        let connected = self.swarm.connected_peers().next().is_some();
         let due = self
             .announced_at
             .is_none_or(|t| t.elapsed() > ANNOUNCE_EVERY);
-        if (self.announce_dirty || due) && !self.announce.is_empty() {
+        let redo = self.announced_alone && connected;
+        if (self.announce_dirty || due || redo) && !self.announce.is_empty() {
             self.announce_dirty = false;
+            self.announced_alone = !connected;
             self.announced_at = Some(Instant::now());
             for k in self.announce.clone() {
                 let _ = self.swarm.behaviour_mut().kad.start_providing(k);
@@ -633,7 +646,9 @@ impl Worker {
                     .found
                     .get(*k)
                     .is_some_and(|p| matches!(self.out_peers.get(p), Some(Some(_))));
-                !linked && last.is_none_or(|t| t.elapsed() > LOOKUP_EVERY)
+                let misses = self.misses.get(*k).copied().unwrap_or(0).min(4);
+                let wait = (LOOKUP_FIRST_RETRY * (1 << misses)).min(LOOKUP_EVERY);
+                !linked && last.is_none_or(|t| t.elapsed() > wait)
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -662,6 +677,7 @@ impl Worker {
                 {
                     let me = *self.swarm.local_peer_id();
                     if let Some(peer) = providers.into_iter().find(|p| *p != me) {
+                        self.misses.remove(&key);
                         self.found.insert(key, peer);
                         self.open_link(peer);
                         if let Some(mut q) = self.swarm.behaviour_mut().kad.query_mut(&id) {
@@ -670,7 +686,16 @@ impl Worker {
                     }
                 }
                 if step.last {
-                    self.lookups.remove(&id);
+                    if let Some(key) = self.lookups.remove(&id) {
+                        let hit = self
+                            .found
+                            .get(&key)
+                            .is_some_and(|p| self.out_peers.contains_key(p));
+                        if !hit {
+                            *self.misses.entry(key).or_insert(0) += 1;
+                            self.note("lookup: contact not online yet".into());
+                        }
+                    }
                 }
             }
             SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received {
