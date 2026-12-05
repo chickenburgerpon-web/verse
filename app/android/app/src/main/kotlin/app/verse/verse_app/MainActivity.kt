@@ -15,6 +15,7 @@ class MainActivity : FlutterActivity() {
     private lateinit var ble: BleTransport
     private var pendingStart: MethodChannel.Result? = null
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var updater: UpdateInstaller? = null
 
     private val blePermissions: Array<String>
         get() = if (Build.VERSION.SDK_INT >= 31) {
@@ -34,6 +35,12 @@ class MainActivity : FlutterActivity() {
         EventChannel(messenger, "verse/ble/events").setStreamHandler(ble)
         MethodChannel(messenger, "verse/ble").setMethodCallHandler { call, result ->
             if (call.method == "start") startWithPermissions(call, result) else ble.onMethodCall(call, result)
+        }
+        // Self-update from GitHub Releases (see lib/src/updater.dart).
+        updater?.unregister()
+        updater = UpdateInstaller(this).also {
+            it.register()
+            MethodChannel(messenger, "verse/update").setMethodCallHandler(it)
         }
         // Calls: a foreground service so Android keeps the microphone and the
         // screen capture running while Verse is in the background.
@@ -81,6 +88,12 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+    }
+
+    override fun onDestroy() {
+        updater?.unregister()
+        updater = null
+        super.onDestroy()
     }
 
     private fun missingPermissions() =
