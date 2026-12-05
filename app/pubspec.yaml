@@ -12,6 +12,8 @@ dependencies:
     sdk: flutter
   flutter_secure_storage: ^11.2.0
   hooks: ^2.2.0
+  image: ^4.13.1
+  image_picker: ^1.2.4
   material_ui: ^1.1.0
   mobile_scanner: ^7.5.0
   native_toolchain_rust: ^1.1.2
