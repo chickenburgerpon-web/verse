@@ -72,10 +72,15 @@ jobs:
           cache: true
       - run: flutter pub get
       - name: flutter build ios
+        env:
+          # Build the Rust/C parts for the same iOS version Xcode links for.
+          IPHONEOS_DEPLOYMENT_TARGET: "15.0"
         # Xcode hides linker errors behind "linker command failed"; print them.
         run: |
           flutter build ios --release --no-codesign -v > ios-build.log 2>&1 || {
-            grep -E -A25 "Undefined symbols|ld: |error:" ios-build.log | head -300
+            grep -v "was built for newer" ios-build.log \
+              | grep -E -A25 "Undefined symbols|ld: error|ld: library|error: |error\[" \
+              | head -400 || true
             exit 1
           }
 
