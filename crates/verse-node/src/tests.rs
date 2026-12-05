@@ -367,8 +367,8 @@ fn channel_posts_spread_and_only_owner_can_post() {
     m.connect(1, 2, T0);
     m.nodes[0].post_to_channel("Версия 0.3", T0 + 1).unwrap();
     m.pump(T0 + 1);
-    for i in 1..3 {
-        let posts = m.nodes[i].store().channel_posts(None, 10).unwrap();
+    for (i, n) in m.nodes.iter().enumerate().take(3).skip(1) {
+        let posts = n.store().channel_posts(None, 10).unwrap();
         let texts: Vec<_> = posts.iter().map(|p| p.text.as_str()).collect();
         assert_eq!(texts, vec!["Версия 0.2", "Версия 0.3"], "node {i}");
     }
