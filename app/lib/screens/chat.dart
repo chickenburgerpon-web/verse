@@ -7,6 +7,7 @@ import '../src/core.dart';
 import '../src/models.dart';
 import 'call.dart';
 import 'common.dart';
+import 'files.dart';
 import 'contact_info.dart';
 
 class ChatScreen extends StatefulWidget {
@@ -23,6 +24,7 @@ class _ChatScreenState extends State<ChatScreen> {
   late List<ChatMessage> _messages;
   late final StreamSubscription<ChatMessage> _incoming;
   late final StreamSubscription<(int, MessageStatus)> _statusSub;
+  late final StreamSubscription<FileProgress> _fileSub;
 
   String get _id => widget.contact.id;
 
@@ -39,7 +41,28 @@ class _ChatScreenState extends State<ChatScreen> {
         if (m.id == id) setState(() => m.status = status);
       }
     });
+    _fileSub = widget.core.files.listen((p) {
+      final (id, done, _, state) = p;
+      for (final m in _messages) {
+        final f = m.file;
+        if (m.id == id && f != null) {
+          setState(() {
+            f.done = done;
+            f.state = state;
+          });
+        }
+      }
+    });
   }
+
+  void _attach() => attachAndSend(
+    context,
+    widget.core,
+    peer: _id,
+    onSent: () {
+      if (mounted) setState(() => _messages = widget.core.history(_id));
+    },
+  );
 
   /// The contact as the core knows it now (their profile may have changed).
   Contact get _contact {
@@ -133,6 +156,7 @@ class _ChatScreenState extends State<ChatScreen> {
               Composer(
                 controller: _input,
                 onSend: _send,
+                onAttach: _attach,
                 hint: on ? 'Сообщение' : 'Сообщение (уйдёт при встрече)',
               ),
             ],
@@ -146,6 +170,7 @@ class _ChatScreenState extends State<ChatScreen> {
   void dispose() {
     _incoming.cancel();
     _statusSub.cancel();
+    _fileSub.cancel();
     _input.dispose();
     super.dispose();
   }

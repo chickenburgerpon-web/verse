@@ -10,6 +10,7 @@ rust-version.workspace = true
 postcard = { version = "1", features = ["alloc"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
 thiserror = "2"
 verse-core = { version = "0.1.0", path = "../verse-core" }
 verse-store = { version = "0.1.0", path = "../verse-store" }

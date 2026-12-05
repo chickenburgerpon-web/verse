@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:material_ui/material_ui.dart';
 
 import '../src/models.dart';
+import 'files.dart';
 
 /// Round picture of a person or group: their photo, or the first letter.
 class VerseAvatar extends StatelessWidget {
@@ -70,7 +71,9 @@ class MessageBubble extends StatelessWidget {
       child: Container(
         constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.8),
         margin: const EdgeInsets.symmetric(vertical: 3),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        padding: m.file != null && (m.file!.isImage || m.file!.isVideo)
+            ? const EdgeInsets.fromLTRB(4, 4, 8, 6)
+            : const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         decoration: BoxDecoration(
           // Our messages: silver gradient; theirs: plain dark grey.
           gradient: m.outgoing
@@ -103,7 +106,12 @@ class MessageBubble extends StatelessWidget {
                   ),
                 ),
               ),
-            Text(m.text, style: TextStyle(color: fg, fontSize: 16)),
+            if (m.file != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 2, bottom: 2),
+                child: FileContent(m, fg: fg),
+              ),
+            if (m.text.isNotEmpty) Text(m.text, style: TextStyle(color: fg, fontSize: 16)),
             const SizedBox(height: 2),
             Row(
               mainAxisSize: MainAxisSize.min,
@@ -128,10 +136,19 @@ class MessageBubble extends StatelessWidget {
 
 /// Text field with a send button, at the bottom of a chat.
 class Composer extends StatelessWidget {
-  const Composer({super.key, required this.controller, required this.onSend, required this.hint});
+  const Composer({
+    super.key,
+    required this.controller,
+    required this.onSend,
+    required this.hint,
+    this.onAttach,
+  });
   final TextEditingController controller;
   final VoidCallback onSend;
   final String hint;
+
+  /// Shows a paper-clip button when set.
+  final VoidCallback? onAttach;
 
   @override
   Widget build(BuildContext context) {
@@ -140,6 +157,12 @@ class Composer extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
         child: Row(
           children: [
+            if (onAttach != null)
+              IconButton(
+                tooltip: 'Прикрепить фото, видео или файл',
+                icon: const Icon(Icons.attach_file),
+                onPressed: onAttach,
+              ),
             Expanded(
               child: TextField(
                 controller: controller,
@@ -176,6 +199,7 @@ String ruError(Object e) {
     'this is not the key of the update channel': 'Это не ключ канала обновлений.',
     'only the creator can post to the update channel': 'Писать в канал может только создатель.',
     'this is your own card': 'Это ваш собственный код.',
+    'cannot read or write the file': 'Не получилось прочитать или записать файл.',
   };
   if (m.startsWith('a group holds at most')) return 'В группе может быть не больше 50 человек.';
   return known[m] ?? m;

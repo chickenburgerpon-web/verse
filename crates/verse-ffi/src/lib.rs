@@ -25,8 +25,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use verse_core::{safety_number, PublicIdentity, MAILBOX_PERIOD_MS};
 use verse_net::{Net, NetEvent};
-use verse_node::{Event, Node, NodeError};
-use verse_store::{ChannelPost, Contact, ContactState, Group, Message, MessageStatus, StoreKey};
+use verse_node::{Event, FileState, FileTarget, Node, NodeError, OutgoingFile};
+use verse_store::{
+    ChannelPost, Contact, ContactState, Group, Message, MessageStatus, Store, StoreKey,
+};
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -60,7 +62,31 @@ fn status_str(s: MessageStatus) -> &'static str {
     }
 }
 
-fn message_json(m: &Message) -> Value {
+fn file_state_str(s: FileState) -> &'static str {
+    match s {
+        FileState::Transferring => "transferring",
+        FileState::Complete => "complete",
+        FileState::Failed => "failed",
+    }
+}
+
+fn message_json(store: &Store, m: &Message) -> Value {
+    let file = m
+        .file
+        .and_then(|id| store.file(&id).ok().flatten())
+        .map(|f| {
+            json!({
+                "id": hex::encode(f.id),
+                "name": f.name,
+                "mime": f.mime,
+                "size": f.size,
+                "path": f.path,
+                "thumb": f.thumb.map(|t| B64.encode(t)),
+                "done": f.done,
+                "total": f.chunks,
+                "state": file_state_str(f.state),
+            })
+        });
     json!({
         "id": m.id,
         "peer": peer_hex(&m.peer),
@@ -69,6 +95,7 @@ fn message_json(m: &Message) -> Value {
         "at": m.at,
         "status": status_str(m.status),
         "group": m.group.map(hex::encode),
+        "file": file,
     })
 }
 
@@ -160,6 +187,20 @@ enum Request {
         peer: String,
         data: String,
     },
+    /// Send a file to a contact (`peer`) or a group (`group`). `path` is
+    /// where it is now; Verse copies it. `thumb` is a small base64 JPEG.
+    SendFile {
+        peer: Option<String>,
+        group: Option<String>,
+        path: String,
+        name: Option<String>,
+        #[serde(default)]
+        mime: String,
+        thumb: Option<String>,
+        /// `path` is a temporary copy Verse may move.
+        #[serde(default)]
+        take: bool,
+    },
     LinkUp {
         link: u64,
         mtu: usize,
@@ -236,8 +277,10 @@ impl Api {
                 _ => outputs.push(json!({ "link": o.link, "data": B64.encode(&o.data) })),
             }
         }
-        let mut events: Vec<Value> = std::iter::from_fn(|| self.node.poll_event())
-            .map(|e| event_json(&e))
+        let raw: Vec<Event> = std::iter::from_fn(|| self.node.poll_event()).collect();
+        let mut events: Vec<Value> = raw
+            .iter()
+            .map(|e| event_json(self.node.store(), e))
             .collect();
         events.append(&mut self.net_events);
         reply["outputs"] = Value::Array(outputs);
@@ -304,7 +347,7 @@ impl Api {
             "request": c.state == ContactState::Request,
             "added_at": c.added_at,
             "safety_number": safety_number(&self.node.identity(), &c.identity),
-            "last": last.as_ref().map(message_json),
+            "last": last.as_ref().map(|m| message_json(self.node.store(), m)),
         }))
     }
 
@@ -328,7 +371,7 @@ impl Api {
             "mine": g.owner == me,
             "members": members,
             "created_at": g.created_at,
-            "last": last.as_ref().map(message_json),
+            "last": last.as_ref().map(|m| message_json(self.node.store(), m)),
         }))
     }
 
@@ -410,7 +453,11 @@ impl Api {
                     before,
                     limit.unwrap_or(50).min(500),
                 )?;
-                Value::Array(list.iter().map(message_json).collect())
+                Value::Array(
+                    list.iter()
+                        .map(|m| message_json(self.node.store(), m))
+                        .collect(),
+                )
             }
             Request::SendGroupText { group, text } => {
                 json!(self
@@ -435,7 +482,7 @@ impl Api {
                 Value::Null
             }
             Request::RemoveContact { peer } => {
-                self.node.store().remove_contact(&parse_peer(&peer)?)?;
+                self.node.remove_contact(&parse_peer(&peer)?)?;
                 Value::Null
             }
             Request::Contacts => {
@@ -457,11 +504,38 @@ impl Api {
                     before,
                     limit.unwrap_or(50).min(500),
                 )?;
-                Value::Array(list.iter().map(message_json).collect())
+                Value::Array(
+                    list.iter()
+                        .map(|m| message_json(self.node.store(), m))
+                        .collect(),
+                )
             }
             Request::SendText { peer, text } => {
                 let id = self.node.send_text(&parse_peer(&peer)?, &text, now)?;
                 json!(id)
+            }
+            Request::SendFile {
+                peer,
+                group,
+                path,
+                name,
+                mime,
+                thumb,
+                take,
+            } => {
+                let to = match (peer, group) {
+                    (Some(p), None) => FileTarget::Contact(parse_peer(&p)?),
+                    (None, Some(g)) => FileTarget::Group(parse_group(&g)?),
+                    _ => return Err(ApiError("give peer or group".into())),
+                };
+                let file = OutgoingFile {
+                    path: path.into(),
+                    name,
+                    mime,
+                    thumb: avatar_from(thumb)?,
+                    take,
+                };
+                json!(self.node.send_file(to, file, now)?)
             }
             Request::SendSignal { peer, data } => {
                 json!(self.node.send_signal(&parse_peer(&peer)?, &data, now)?)
@@ -535,7 +609,7 @@ impl Api {
     }
 }
 
-fn event_json(e: &Event) -> Value {
+fn event_json(store: &Store, e: &Event) -> Value {
     match e {
         Event::PeerConnected {
             link,
@@ -547,7 +621,9 @@ fn event_json(e: &Event) -> Value {
         Event::PeerDisconnected { link, peer } => json!({
             "type": "peer_disconnected", "link": link, "peer": peer.as_ref().map(peer_hex),
         }),
-        Event::MessageReceived(m) => json!({ "type": "message", "message": message_json(m) }),
+        Event::MessageReceived(m) => {
+            json!({ "type": "message", "message": message_json(store, m) })
+        }
         Event::MessageStatus { id, status } => json!({
             "type": "status", "id": id, "status": status_str(*status),
         }),
@@ -556,6 +632,15 @@ fn event_json(e: &Event) -> Value {
         Event::ChannelPost(p) => json!({ "type": "channel_post", "post": post_json(p) }),
         Event::Signal { peer, data } => json!({
             "type": "signal", "peer": peer_hex(peer), "data": data,
+        }),
+        Event::FileProgress {
+            message,
+            done,
+            total,
+            state,
+        } => json!({
+            "type": "file", "message": message, "done": done, "total": total,
+            "state": file_state_str(*state),
         }),
     }
 }
@@ -834,6 +919,48 @@ mod tests {
             .any(|e| e["type"] == "status" && e["status"] == "delivered"));
         let hist = call(&mut b, json!({"op": "messages", "peer": ma["id"]}));
         assert_eq!(hist["ok"][0]["text"], "привет");
+
+        // A photo goes the same way, in pieces.
+        let photo: Vec<u8> = (0..40_000u32).map(|i| (i % 253) as u8).collect();
+        let src = dir.path().join("cat.jpg");
+        std::fs::write(&src, &photo).unwrap();
+        let send = call(
+            &mut a,
+            json!({"op": "send_file", "peer": mb["id"], "path": src.to_str().unwrap(),
+                   "mime": "image/jpeg", "thumb": B64.encode([9u8; 4])}),
+        );
+        assert!(send["ok"].is_i64(), "{send}");
+        from_a.push(send);
+        b_events.clear();
+        for _ in 0..20 {
+            for r in std::mem::take(&mut from_a) {
+                for e in deliver(&r, &mut b, 7) {
+                    if e["type"] == "_outputs" {
+                        from_b.push(e["reply"].clone());
+                    }
+                    b_events.push(e);
+                }
+            }
+            for r in std::mem::take(&mut from_b) {
+                for e in deliver(&r, &mut a, 3) {
+                    if e["type"] == "_outputs" {
+                        from_a.push(e["reply"].clone());
+                    }
+                }
+            }
+        }
+        assert!(b_events
+            .iter()
+            .any(|e| e["type"] == "file" && e["state"] == "complete" && e["done"] == e["total"]));
+        let hist = call(&mut b, json!({"op": "messages", "peer": ma["id"]}));
+        let f = &hist["ok"][1]["file"];
+        assert_eq!(f["name"], "cat.jpg");
+        assert_eq!(f["mime"], "image/jpeg");
+        assert_eq!(f["state"], "complete");
+        assert_eq!(f["thumb"], B64.encode([9u8; 4]));
+        assert_eq!(std::fs::read(f["path"].as_str().unwrap()).unwrap(), photo);
+        let mine = call(&mut a, json!({"op": "messages", "peer": mb["id"]}));
+        assert_eq!(mine["ok"][1]["status"], "delivered");
     }
 
     #[test]
