@@ -133,6 +133,16 @@ enum Request {
     AcceptContact {
         peer: String,
     },
+    /// Show our card to the phone held next to ours on `link`.
+    TouchOffer {
+        link: u64,
+        #[serde(default)]
+        accept: bool,
+    },
+    /// Exchange contacts with `peer`, whose card came by touch.
+    TouchAccept {
+        peer: String,
+    },
     Groups,
     CreateGroup {
         name: String,
@@ -418,6 +428,14 @@ impl Api {
                 let c = self.node.add_contact(&card, now)?;
                 self.contact_json(&c)?
             }
+            Request::TouchOffer { link, accept } => {
+                self.node.send_touch(link, accept)?;
+                Value::Null
+            }
+            Request::TouchAccept { peer } => {
+                let c = self.node.touch_accept(&parse_peer(&peer)?, now)?;
+                self.contact_json(&c)?
+            }
             Request::AcceptContact { peer } => {
                 self.node.accept_contact(&parse_peer(&peer)?)?;
                 Value::Null
@@ -665,6 +683,19 @@ fn event_json(store: &Store, e: &Event) -> Value {
         } => json!({
             "type": "file", "message": message, "done": done, "total": total,
             "state": file_state_str(*state),
+        }),
+        Event::Touch {
+            link,
+            peer,
+            name,
+            about,
+            avatar,
+            accept,
+            is_contact,
+        } => json!({
+            "type": "touch", "link": link, "peer": peer_hex(peer), "name": name,
+            "about": about, "avatar": avatar.as_ref().map(|a| B64.encode(a)),
+            "accept": accept, "is_contact": is_contact,
         }),
     }
 }

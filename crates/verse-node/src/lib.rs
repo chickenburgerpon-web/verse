@@ -75,6 +75,8 @@ pub enum NodeError {
     Core(#[from] verse_core::Error),
     #[error("unknown contact")]
     UnknownContact,
+    #[error("that phone is not connected")]
+    NotConnected,
     #[error("this is your own card")]
     OwnCard,
     #[error("message is too long")]
@@ -134,6 +136,18 @@ pub enum Event {
         done: u32,
         total: u32,
         state: FileState,
+    },
+    /// A phone held right next to ours showed us its contact card
+    /// (`accept` = they already said yes to the exchange). The card is
+    /// checked: it belongs to the peer on the other end of `link`.
+    Touch {
+        link: LinkId,
+        peer: PublicIdentity,
+        name: String,
+        about: String,
+        avatar: Option<Vec<u8>>,
+        accept: bool,
+        is_contact: bool,
     },
 }
 
@@ -208,6 +222,27 @@ struct Hello {
     channel_head: u64,
 }
 
+/// `Announce` bodies that start with this carry a [`Touch`], not a
+/// [`Hello`]. Ten 0xFF bytes are a varint that never ends, so apps from
+/// before touch exchange fail to read a `Hello` from it and ignore it.
+const TOUCH_MAGIC: [u8; 11] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, b'T',
+];
+
+/// Our contact card for a phone held right next to ours. Only ever sent on
+/// one link (never relayed), inside that link's Noise session.
+#[derive(Clone, Serialize, Deserialize)]
+struct Touch {
+    card: String,
+    about: String,
+    avatar: Vec<u8>,
+    /// We already agreed to exchange contacts.
+    accept: bool,
+}
+
+/// How many recent touch cards the node remembers (for `touch_accept`).
+const TOUCH_KEEP: usize = 16;
+
 enum LinkState {
     Handshaking(Box<Handshake>),
     Open {
@@ -237,6 +272,8 @@ pub struct Node {
     outputs: VecDeque<Output>,
     events: VecDeque<Event>,
     files_dir: Option<PathBuf>,
+    /// Touch cards received lately, newest last.
+    touches: Vec<(PublicIdentity, Touch)>,
 }
 
 impl Node {
@@ -268,6 +305,7 @@ impl Node {
             outputs: VecDeque::new(),
             events: VecDeque::new(),
             files_dir: None,
+            touches: Vec::new(),
         })
     }
 
@@ -866,6 +904,9 @@ impl Node {
         match packet.kind {
             Kind::Message => {}
             Kind::Channel => return self.on_channel_packet(packet, from, now),
+            Kind::Announce if packet.body.starts_with(&TOUCH_MAGIC) => {
+                return self.on_touch(&packet.body[TOUCH_MAGIC.len()..], from)
+            }
             Kind::Announce => return self.on_hello(&packet, from),
             Kind::Ack => return Ok(()),
         }
@@ -1112,6 +1153,100 @@ impl Node {
         })?;
         self.events.push_back(Event::GroupUpdated(id));
         Ok(())
+    }
+
+    /// A phone next to ours sent its card. Shown only if the card really
+    /// is theirs (the Noise handshake proved who is on this link).
+    fn on_touch(&mut self, body: &[u8], from: LinkId) -> Result<()> {
+        let Some(peer) = self.link_peer(from) else {
+            return Ok(());
+        };
+        let Ok(touch) = postcard::from_bytes::<Touch>(body) else {
+            return Ok(());
+        };
+        let Ok(card) = ContactCard::from_text(&touch.card) else {
+            return Ok(());
+        };
+        if *card.identity() != peer
+            || touch.about.len() > MAX_ABOUT
+            || touch.avatar.len() > MAX_AVATAR
+        {
+            return Ok(());
+        }
+        let is_contact = self
+            .store
+            .contact(&peer)?
+            .is_some_and(|c| c.state == ContactState::Contact);
+        self.events.push_back(Event::Touch {
+            link: from,
+            peer,
+            name: card.name.clone(),
+            about: touch.about.clone(),
+            avatar: (!touch.avatar.is_empty()).then(|| touch.avatar.clone()),
+            accept: touch.accept,
+            is_contact,
+        });
+        self.touches.retain(|(p, _)| *p != peer);
+        self.touches.push((peer, touch));
+        if self.touches.len() > TOUCH_KEEP {
+            self.touches.remove(0);
+        }
+        Ok(())
+    }
+
+    fn link_peer(&self, link: LinkId) -> Option<PublicIdentity> {
+        match self.links.get(&link)?.state {
+            LinkState::Open { peer, .. } => Some(peer),
+            _ => None,
+        }
+    }
+
+    /// Show our card to the phone on `link` (held right next to ours).
+    /// `accept` tells them we agree to exchange contacts.
+    pub fn send_touch(&mut self, link: LinkId, accept: bool) -> Result<()> {
+        if self.link_peer(link).is_none() {
+            return Err(NodeError::NotConnected);
+        }
+        let p = self.store.profile()?;
+        let touch = Touch {
+            card: self.my_card()?,
+            about: p.about,
+            avatar: p.avatar.unwrap_or_default(),
+            accept,
+        };
+        let mut body = TOUCH_MAGIC.to_vec();
+        body.extend(postcard::to_allocvec(&touch).map_err(|_| verse_core::Error::Malformed)?);
+        self.send_on_link(link, &Packet::new(Kind::Announce, None, body))
+    }
+
+    /// Say yes to the exchange with `peer`, whose card came by touch: add
+    /// them as a contact (with the name and picture they showed) and tell
+    /// them, on any link we have to them.
+    pub fn touch_accept(&mut self, peer: &PublicIdentity, now: i64) -> Result<Contact> {
+        let touch = self
+            .touches
+            .iter()
+            .rev()
+            .find(|(p, _)| p == peer)
+            .map(|(_, t)| t.clone())
+            .ok_or(NodeError::UnknownContact)?;
+        let mut contact = self.add_contact(&touch.card, now)?;
+        if contact.profile_ver == 0 {
+            contact.about = touch.about.clone();
+            contact.avatar = (!touch.avatar.is_empty()).then(|| touch.avatar.clone());
+            self.store.add_contact(&contact)?;
+        }
+        let links: Vec<LinkId> = self
+            .links
+            .iter()
+            .filter(|(_, l)| matches!(&l.state, LinkState::Open { peer: p, .. } if p == peer))
+            .map(|(id, _)| *id)
+            .collect();
+        if let Some(link) = links.first() {
+            self.send_touch(*link, true)?;
+        }
+        self.events.push_back(Event::ContactUpdated(*peer));
+        Ok(contact)
     }
 
     /// A neighbour told us how far its update channel goes: send it what

@@ -25,6 +25,8 @@ class Ble implements Transport {
         return LinkMtu(link, m['mtu'] as int);
       case 'down':
         return LinkDown(link);
+      case 'rssi':
+        return LinkRssi(link, m['rssi'] as int);
       case 'data':
         return LinkData(link, m['data'] as Uint8List);
       default:
@@ -49,6 +51,15 @@ class Ble implements Transport {
   @override
   void send(int link, Uint8List data) {
     _methods.invokeMethod('send', {'link': link, 'data': data});
+  }
+
+  /// Report signal strengths (for touch-to-exchange) or stop doing so.
+  Future<void> setProximity(bool on) async {
+    try {
+      await _methods.invokeMethod('proximity', {'on': on});
+    } on PlatformException {
+      // Older native side or Bluetooth off: nothing to report.
+    }
   }
 
   @override

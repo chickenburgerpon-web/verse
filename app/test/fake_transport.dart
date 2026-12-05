@@ -49,4 +49,7 @@ class FakeTransport implements Transport {
 
   @override
   void disconnect(int l) {}
+
+  /// Pretend the other phone is [dbm] strong (Bluetooth proximity).
+  void rssi(int dbm) => _events.add(LinkRssi(link, dbm));
 }

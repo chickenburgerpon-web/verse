@@ -826,3 +826,73 @@ fn file_names_are_made_safe() {
     let s = safe_file_name(&long);
     assert!(s.len() <= 120 && s.ends_with(".mp4"));
 }
+
+#[test]
+fn touch_exchange_adds_both_contacts() {
+    let mut net = Net::new();
+    net.a
+        .set_profile("Аня", "привет", Some(vec![1, 2, 3]), T0)
+        .unwrap();
+    net.b.set_name("Боря", T0).unwrap();
+    net.connect(180, T0);
+    events(&mut net.a);
+    events(&mut net.b);
+
+    net.a.send_touch(LA, false).unwrap();
+    net.pump(T0);
+    let ev = events(&mut net.b);
+    let Some(Event::Touch {
+        link,
+        peer,
+        name,
+        about,
+        avatar,
+        accept,
+        is_contact,
+    }) = ev.into_iter().find(|e| matches!(e, Event::Touch { .. }))
+    else {
+        panic!("no touch event");
+    };
+    assert_eq!(link, LB);
+    assert_eq!(peer, net.a.identity());
+    assert_eq!(name, "Аня");
+    assert_eq!(about, "привет");
+    assert_eq!(avatar, Some(vec![1, 2, 3]));
+    assert!(!accept && !is_contact);
+
+    // B says yes: A becomes B's contact with the picture, and A hears it.
+    net.b.send_touch(LB, false).unwrap();
+    let c = net.b.touch_accept(&net.a.identity(), T0).unwrap();
+    assert_eq!(c.avatar, Some(vec![1, 2, 3]));
+    assert_eq!(c.state, ContactState::Contact);
+    net.pump(T0);
+    let ev = events(&mut net.a);
+    assert!(ev
+        .iter()
+        .any(|e| matches!(e, Event::Touch { accept: true, .. })));
+    net.a.touch_accept(&net.b.identity(), T0).unwrap();
+    assert!(net.a.store().contact(&net.b.identity()).unwrap().is_some());
+
+    // Now they can talk.
+    net.a.send_text(&net.b.identity(), "ура", T0).unwrap();
+    net.pump(T0);
+    assert!(events(&mut net.b)
+        .iter()
+        .any(|e| matches!(e, Event::MessageReceived(m) if m.body == "ура".as_bytes())));
+}
+
+#[test]
+fn touch_without_card_cannot_be_accepted() {
+    let mut net = Net::new();
+    net.connect(180, T0);
+    assert!(net.a.touch_accept(&net.b.identity(), T0).is_err());
+    assert!(net.a.send_touch(99, false).is_err());
+}
+
+#[test]
+fn old_apps_ignore_touch_announces() {
+    // What a 0.2.1 app does with an Announce body: read a Hello from it.
+    let mut body = TOUCH_MAGIC.to_vec();
+    body.extend(postcard::to_allocvec(&(String::from("x"), 5u8)).unwrap());
+    assert!(postcard::from_bytes::<Hello>(&body).is_err());
+}

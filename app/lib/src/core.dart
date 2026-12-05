@@ -32,6 +32,8 @@ class VerseCore extends ChangeNotifier {
   final _posts = StreamController<ChannelPost>.broadcast();
   final _signals = StreamController<(String, String)>.broadcast();
   final _files = StreamController<FileProgress>.broadcast();
+  final _touches = StreamController<TouchCard>.broadcast();
+  final _rssi = StreamController<(int, String, int)>.broadcast();
 
   /// Peers connected right now, by link id.
   final Map<int, String> _linkPeers = {};
@@ -63,6 +65,13 @@ class VerseCore extends ChangeNotifier {
 
   /// Files moving: (message id, pieces done, total, state).
   Stream<FileProgress> get files => _files.stream;
+
+  /// Cards shown by phones held right next to ours.
+  Stream<TouchCard> get touches => _touches.stream;
+
+  /// Bluetooth signal strength of connected neighbours, while proximity is
+  /// on: (link, peer id, dBm).
+  Stream<(int, String, int)> get rssi => _rssi.stream;
 
   /// Live call signals from contacts: (peer id, JSON text).
   Stream<(String, String)> get signals => _signals.stream;
@@ -289,6 +298,27 @@ class VerseCore extends ChangeNotifier {
     notifyListeners();
   }
 
+  // ---- touch to exchange contacts ------------------------------------------
+
+  /// Measure how close Bluetooth neighbours are (only while the app is open).
+  Future<void> setProximity(bool on) async {
+    for (final t in _transports) {
+      if (t is Ble) await t.setProximity(on);
+    }
+  }
+
+  /// Show our card to the phone on [link]; [accept] says we agree.
+  void touchOffer(int link, {bool accept = false}) {
+    _call({'op': 'touch_offer', 'link': link, 'accept': accept});
+  }
+
+  /// Exchange contacts with [peer], whose card came by touch.
+  Contact touchAccept(String peer) {
+    final c = Contact.fromJson(_call({'op': 'touch_accept', 'peer': peer}) as Map<String, dynamic>);
+    notifyListeners();
+    return c;
+  }
+
   /// Send a call signal now. False when the contact cannot be reached.
   bool sendSignal(String peer, String data) =>
       _call({'op': 'send_signal', 'peer': peer, 'data': data}) as bool;
@@ -386,6 +416,9 @@ class VerseCore extends ChangeNotifier {
         case LinkUp(:final link, :final mtu, :final initiator):
           _linkTransport[link] = t;
           _call({'op': 'link_up', 'link': link, 'mtu': mtu, 'initiator': initiator});
+        case LinkRssi(:final link, :final rssi):
+          final peer = _linkPeers[link];
+          if (peer != null) _rssi.add((link, peer, rssi));
         case LinkMtu(:final link, :final mtu):
           _call({'op': 'link_mtu', 'link': link, 'mtu': mtu});
         case LinkDown(:final link):
@@ -426,6 +459,8 @@ class VerseCore extends ChangeNotifier {
           e['total'] as int,
           FileState.parse(e['state'] as String),
         ));
+      case 'touch':
+        _touches.add(TouchCard.fromJson(e));
       case 'contact' || 'group':
         notifyListeners();
       case 'channel_post':
