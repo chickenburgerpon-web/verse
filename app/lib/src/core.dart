@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -337,12 +338,30 @@ class VerseCore extends ChangeNotifier {
     return out;
   }
 
+  /// DNS servers of the active network. Only Android can tell us; elsewhere
+  /// the core reads the system settings itself.
+  static Future<List<String>> _dnsServers() async {
+    if (!Platform.isAndroid) return [];
+    try {
+      final list = await const MethodChannel('verse/lan').invokeListMethod<String>('dnsServers');
+      return list ?? [];
+    } on PlatformException {
+      return [];
+    } on MissingPluginException {
+      return [];
+    }
+  }
+
+  /// Diagnostics of the internet connection, for the info sheet.
+  Map<String, dynamic> netInfo() => _call({'op': 'net_info'}) as Map<String, dynamic>;
+
   /// Join the internet: find contacts through the DHT, no server needed.
   Future<void> startInternet() async {
     final addrs = await _listenAddrs();
+    final dns = await _dnsServers();
     _netAddrs = addrs.join(',');
     try {
-      _call({'op': 'net_start', 'listen': addrs});
+      _call({'op': 'net_start', 'listen': addrs, 'dns': dns});
       net = const NetState();
       transportStatus.remove('Интернет');
       _netPoll ??= Timer.periodic(const Duration(milliseconds: 300), (_) => _call({'op': 'poll'}));

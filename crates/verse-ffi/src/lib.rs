@@ -228,8 +228,13 @@ enum Request {
         /// Treat local addresses as reachable (tests, one-room setups).
         #[serde(default)]
         local: bool,
+        /// DNS servers of the active network (phones).
+        #[serde(default)]
+        dns: Vec<String>,
     },
     NetStop,
+    /// Diagnostics for the internet connection.
+    NetInfo,
 }
 
 /// Link ids of internet links start here (Bluetooth and Wi‑Fi use lower ones).
@@ -573,6 +578,7 @@ impl Api {
                 listen,
                 bootstrap,
                 local,
+                dns,
             } => {
                 if self.net.is_none() {
                     let parse = |v: Vec<String>| {
@@ -586,6 +592,8 @@ impl Api {
                         first_link: NET_FIRST_LINK,
                         dht_server: local,
                         trust_local: local,
+                        // Skip anything unparsable (e.g. "fe80::1%wlan0").
+                        dns: dns.iter().filter_map(|d| d.parse().ok()).collect(),
                         ..Default::default()
                     })
                     .map_err(|e| ApiError(e.to_string()))?;
@@ -594,6 +602,22 @@ impl Api {
                 }
                 Value::Null
             }
+            Request::NetInfo => match &self.net {
+                None => json!({ "running": false }),
+                Some(net) => {
+                    let i = net.info();
+                    json!({
+                        "running": true,
+                        "peer_id": i.peer_id,
+                        "listen": i.listen,
+                        "external": i.external,
+                        "connected": i.connected,
+                        "relays": i.relays,
+                        "dns": i.dns,
+                        "log": i.log,
+                    })
+                }
+            },
             Request::NetStop => {
                 if let Some(net) = self.net.take() {
                     drop(net);
@@ -825,6 +849,13 @@ mod tests {
             );
             assert!(r["error"].is_null(), "{r}");
         }
+        let info = call(&mut a, json!({"op": "net_info"}))["ok"].clone();
+        assert_eq!(info["running"], true);
+        assert!(!info["listen"].as_array().unwrap().is_empty(), "{info}");
+        assert!(info["log"].as_array().unwrap()[0]
+            .as_str()
+            .unwrap()
+            .contains("DHT"));
         let sent = call(
             &mut a,
             json!({"op": "send_text", "peer": mb["id"], "text": "из Ставрополя"}),

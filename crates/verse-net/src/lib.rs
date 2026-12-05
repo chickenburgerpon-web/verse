@@ -18,7 +18,7 @@
 //! The network runs on its own thread. [`Net::send`] and [`Net::try_recv`]
 //! are cheap and never block, so the FFI layer can call them on every poll.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -87,6 +87,9 @@ pub struct Config {
     pub relay_server: bool,
     /// Treat private and loopback addresses as reachable (tests, LAN).
     pub trust_local: bool,
+    /// DNS servers to use. Empty: the system's (desktop) or public ones.
+    /// Phones pass the servers Android/iOS report for the active network.
+    pub dns: Vec<std::net::IpAddr>,
 }
 
 impl Default for Config {
@@ -98,9 +101,26 @@ impl Default for Config {
             dht_server: false,
             relay_server: false,
             trust_local: false,
+            dns: Vec::new(),
         }
     }
 }
+
+/// A snapshot for the diagnostics screen.
+#[derive(Clone, Debug, Default)]
+pub struct Info {
+    pub peer_id: String,
+    pub listen: Vec<String>,
+    pub external: Vec<String>,
+    pub connected: usize,
+    pub relays: usize,
+    pub dns: Vec<String>,
+    /// Recent events, newest last: dial errors, listen errors, lookups.
+    pub log: Vec<String>,
+}
+
+/// Most lines kept in the diagnostics log.
+const LOG_LINES: usize = 60;
 
 /// What the network reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +147,7 @@ enum Command {
     Announce(Vec<Mailbox>),
     Want(Vec<Mailbox>),
     ListenAddrs(oneshot::Sender<Vec<Multiaddr>>),
+    Info(oneshot::Sender<Info>),
     PeerId(oneshot::Sender<PeerId>),
 }
 
@@ -231,6 +252,13 @@ impl Net {
         rx.blocking_recv().unwrap_or_default()
     }
 
+    /// Diagnostics: what the network is doing and what went wrong.
+    pub fn info(&self) -> Info {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.cmd.send(Command::Info(tx));
+        rx.blocking_recv().unwrap_or_default()
+    }
+
     pub fn peer_id(&self) -> Option<PeerId> {
         let (tx, rx) = oneshot::channel();
         let _ = self.cmd.send(Command::PeerId(tx));
@@ -300,6 +328,9 @@ struct Worker {
     bootstrap: Vec<Multiaddr>,
     bootstrapped_at: Option<Instant>,
     status: Status,
+    log: VecDeque<String>,
+    dns: Vec<String>,
+    started: Instant,
     dht_server: bool,
     trust_local: bool,
     link_events: mpsc::UnboundedReceiver<LinkEvent>,
@@ -334,7 +365,12 @@ impl Worker {
             )
             .map_err(|e| start(&e))?
             .with_quic();
-        let (dns, dns_opts) = dns_config();
+        let (dns, dns_opts) = dns_config(&config.dns);
+        let dns_desc: Vec<String> = dns
+            .name_servers()
+            .iter()
+            .map(|n| n.ip.to_string())
+            .collect();
         let builder = builder.with_dns_config(dns, dns_opts);
         let relay_server = config.relay_server;
         let mut swarm = builder
@@ -384,15 +420,11 @@ impl Worker {
         } else {
             config.listen
         };
-        let mut listening = 0;
+        let mut listen_errors = Vec::new();
         for a in listen {
-            match swarm.listen_on(a.clone()) {
-                Ok(_) => listening += 1,
-                Err(e) => tracing::warn!(%a, %e, "cannot listen"),
+            if let Err(e) = swarm.listen_on(a.clone()) {
+                listen_errors.push(format!("listen {a}: {e}"));
             }
-        }
-        if listening == 0 {
-            tracing::warn!("no listen address; only relays will work");
         }
 
         let mut control = swarm.behaviour().stream.new_control();
@@ -425,7 +457,7 @@ impl Worker {
             config.bootstrap
         };
 
-        Ok(Worker {
+        let mut worker = Worker {
             swarm,
             control,
             events,
@@ -443,11 +475,28 @@ impl Worker {
             bootstrap,
             bootstrapped_at: None,
             status: Status::default(),
+            log: VecDeque::new(),
+            dns: dns_desc,
+            started: Instant::now(),
             dht_server: config.dht_server,
             trust_local: config.trust_local,
             link_events: link_rx,
             link_events_tx: link_tx,
-        })
+        };
+        for e in listen_errors {
+            worker.note(e);
+        }
+        Ok(worker)
+    }
+
+    /// Add a line to the diagnostics log.
+    fn note(&mut self, line: String) {
+        let t = self.started.elapsed().as_secs();
+        tracing::debug!("{line}");
+        if self.log.len() >= LOG_LINES {
+            self.log.pop_front();
+        }
+        self.log.push_back(format!("{t:>4}s {line}"));
     }
 
     async fn run(mut self, mut cmds: mpsc::UnboundedReceiver<Command>) {
@@ -477,8 +526,13 @@ impl Worker {
                 .collect();
             self.swarm.behaviour_mut().kad.add_address(&peer, addr);
         }
-        if self.swarm.behaviour_mut().kad.bootstrap().is_ok() {
-            self.bootstrapped_at = Some(Instant::now());
+        self.bootstrapped_at = Some(Instant::now());
+        match self.swarm.behaviour_mut().kad.bootstrap() {
+            Ok(_) => self.note(format!(
+                "joining DHT via {} bootstrap nodes",
+                self.bootstrap.len()
+            )),
+            Err(e) => self.note(format!("DHT bootstrap: {e}")),
         }
     }
 
@@ -514,6 +568,21 @@ impl Worker {
             }
             Command::ListenAddrs(tx) => {
                 let _ = tx.send(self.swarm.listeners().cloned().collect());
+            }
+            Command::Info(tx) => {
+                let _ = tx.send(Info {
+                    peer_id: self.swarm.local_peer_id().to_string(),
+                    listen: self.swarm.listeners().map(|a| a.to_string()).collect(),
+                    external: self
+                        .swarm
+                        .external_addresses()
+                        .map(|a| a.to_string())
+                        .collect(),
+                    connected: self.swarm.connected_peers().count(),
+                    relays: self.relays.len(),
+                    dns: self.dns.clone(),
+                    log: self.log.iter().cloned().collect(),
+                });
             }
             Command::PeerId(tx) => {
                 let _ = tx.send(*self.swarm.local_peer_id());
@@ -583,6 +652,9 @@ impl Worker {
                 step,
                 ..
             })) => {
+                if let QueryResult::Bootstrap(Err(e)) = &result {
+                    self.note(format!("DHT bootstrap failed: {e}"));
+                }
                 if let QueryResult::GetProviders(Ok(GetProvidersOk::FoundProviders {
                     key,
                     providers,
@@ -639,6 +711,7 @@ impl Worker {
             SwarmEvent::Behaviour(BehaviourEvent::RelayClient(
                 relay::client::Event::ReservationReqAccepted { relay_peer_id, .. },
             )) => {
+                self.note(format!("relay {} accepted us", short(&relay_peer_id)));
                 self.relay_tries.remove(&relay_peer_id);
                 self.relays.insert(relay_peer_id);
                 self.announce_dirty = true;
@@ -662,7 +735,30 @@ impl Worker {
                     }
                 }
             }
-            SwarmEvent::ListenerError { .. } => {}
+            SwarmEvent::ListenerError { error, .. } => {
+                self.note(format!("listener error: {error}"));
+            }
+            SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+                // Only the first few failures matter to a person reading the
+                // log; the DHT dials many peers that are simply gone.
+                if self.swarm.connected_peers().next().is_none() {
+                    let who = peer_id.map(|p| short(&p)).unwrap_or_default();
+                    let mut msg = error.to_string();
+                    msg.truncate(300);
+                    self.note(format!("dial {who} failed: {msg}"));
+                }
+            }
+            SwarmEvent::ConnectionEstablished {
+                peer_id,
+                endpoint,
+                num_established,
+                ..
+            } => {
+                if num_established.get() == 1 && self.swarm.connected_peers().count() <= 3 {
+                    let addr = endpoint.get_remote_address().clone();
+                    self.note(format!("connected {} via {addr}", short(&peer_id)));
+                }
+            }
             SwarmEvent::ExternalAddrConfirmed { .. } => {
                 self.announce_dirty = true;
             }
@@ -793,8 +889,24 @@ async fn run_link(
 }
 
 /// The system's DNS servers, or public ones if they cannot be read.
-fn dns_config() -> (libp2p::dns::ResolverConfig, libp2p::dns::ResolverOpts) {
+fn dns_config(
+    given: &[std::net::IpAddr],
+) -> (libp2p::dns::ResolverConfig, libp2p::dns::ResolverOpts) {
     use hickory_resolver::config::NameServerConfig;
+    if !given.is_empty() {
+        // The network's own servers first, public ones as a fallback.
+        let mut servers: Vec<NameServerConfig> = given
+            .iter()
+            .map(|ip| NameServerConfig::udp_and_tcp(*ip))
+            .collect();
+        for ip in ["1.1.1.1", "77.88.8.8"] {
+            servers.push(NameServerConfig::udp_and_tcp(ip.parse().expect("valid")));
+        }
+        return (
+            libp2p::dns::ResolverConfig::from_name_servers(servers),
+            Default::default(),
+        );
+    }
     // On Android hickory reads the DNS servers through JNI and needs an
     // ndk-context that Flutter apps never set up: it panics. Phones use
     // public resolvers instead.
@@ -816,6 +928,12 @@ fn dns_config() -> (libp2p::dns::ResolverConfig, libp2p::dns::ResolverOpts) {
             )
         }
     }
+}
+
+/// The tail of a peer id, enough to tell peers apart in a log.
+fn short(p: &PeerId) -> String {
+    let s = p.to_string();
+    format!("…{}", &s[s.len().saturating_sub(6)..])
 }
 
 fn relay_of(a: &Multiaddr) -> Option<PeerId> {

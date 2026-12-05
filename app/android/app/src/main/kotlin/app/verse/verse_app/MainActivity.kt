@@ -3,6 +3,7 @@ package app.verse.verse_app
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import io.flutter.embedding.android.FlutterActivity
@@ -70,6 +71,14 @@ class MainActivity : FlutterActivity() {
         // Wi-Fi: Android drops broadcast packets unless we hold this lock.
         MethodChannel(messenger, "verse/lan").setMethodCallHandler { call, result ->
             when (call.method) {
+                // DNS servers of the active network, for the Rust core (it
+                // cannot ask Android itself).
+                "dnsServers" -> {
+                    val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                    val net = cm.activeNetwork
+                    val props = if (net != null) cm.getLinkProperties(net) else null
+                    result.success(props?.dnsServers?.mapNotNull { it.hostAddress } ?: emptyList<String>())
+                }
                 "acquire" -> {
                     if (multicastLock == null) {
                         val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
