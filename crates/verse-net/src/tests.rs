@@ -1,6 +1,17 @@
 use super::*;
 
+/// An unreachable peer: a node with no other bootstrap would fall back to
+/// the public DHT, and on CI (which has internet) the test would then run
+/// against thousands of real nodes instead of our three.
+const NOWHERE: &str =
+    "/ip4/127.0.0.1/tcp/9/p2p/12D3KooWD3eckifWpRn9wQpMG9R9hX3sD158z7EqHWmweQAJU5SA";
+
 fn local(server: bool, bootstrap: Vec<Multiaddr>) -> Net {
+    let bootstrap = if bootstrap.is_empty() {
+        vec![NOWHERE.parse().unwrap()]
+    } else {
+        bootstrap
+    };
     Net::start(Config {
         listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
         bootstrap,
