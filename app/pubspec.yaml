@@ -12,6 +12,7 @@ dependencies:
   flutter:
     sdk: flutter
   flutter_secure_storage: ^11.2.0
+  flutter_webrtc: ^1.7.0
   hooks: ^2.2.0
   material_ui: ^1.1.0
   mobile_scanner: ^7.5.0

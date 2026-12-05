@@ -39,6 +39,8 @@ pub const RELAY_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 pub const RELAY_CAP: usize = 500;
 /// Longest text message, in bytes of UTF-8.
 pub const MAX_TEXT: usize = 8 * 1024;
+/// Longest call signal (an SDP offer with many codecs is a few KB).
+pub const MAX_SIGNAL: usize = 32 * 1024;
 
 const FRAME_HANDSHAKE: u8 = 1;
 const FRAME_DATA: u8 = 2;
@@ -79,6 +81,12 @@ pub enum Event {
         id: i64,
         status: MessageStatus,
     },
+    /// A live call signal from a contact (offer, answer, ICE candidate,
+    /// hang-up...). Not stored: it only matters while the call is on.
+    Signal {
+        peer: PublicIdentity,
+        data: String,
+    },
 }
 
 /// Bytes the transport must write to a link, in order.
@@ -91,8 +99,17 @@ pub struct Output {
 /// What travels inside the Double Ratchet.
 #[derive(Serialize, Deserialize)]
 enum Inner {
-    Text { text: String, sent_at: i64 },
-    Receipt { packet_id: [u8; 16] },
+    Text {
+        text: String,
+        sent_at: i64,
+    },
+    Receipt {
+        packet_id: [u8; 16],
+    },
+    /// Call signalling. New variants go at the end: postcard numbers them.
+    Signal {
+        data: String,
+    },
 }
 
 enum LinkState {
@@ -240,6 +257,29 @@ impl Node {
             self.mark_sent(&packet.id)?;
         }
         Ok(id)
+    }
+
+    /// Send a live call signal to a contact right now. Unlike text it is not
+    /// stored or retried: a late signal is useless. Returns whether it left
+    /// this device (directly or to neighbours that pass it on).
+    pub fn send_signal(&mut self, to: &PublicIdentity, data: &str, now: i64) -> Result<bool> {
+        if data.len() > MAX_SIGNAL {
+            return Err(NodeError::TooLong);
+        }
+        if self.store.contact(to)?.is_none() {
+            return Err(NodeError::UnknownContact);
+        }
+        let packet = self.seal(
+            to,
+            &Inner::Signal {
+                data: data.to_string(),
+            },
+            now,
+        )?;
+        if self.send_packet_to(to, &packet)? {
+            return Ok(true);
+        }
+        self.spread(&packet, None)
     }
 
     pub fn poll_output(&mut self) -> Option<Output> {
@@ -431,8 +471,10 @@ impl Node {
         };
         let peer = *ratchet.peer();
         self.store.save_session(&ratchet, now)?;
-        let inner: Inner =
-            postcard::from_bytes(&plain).map_err(|_| verse_core::Error::Malformed)?;
+        let Ok(inner) = postcard::from_bytes::<Inner>(&plain) else {
+            // A kind of message from a newer version: skip it, keep the link.
+            return Ok(());
+        };
         match inner {
             Inner::Text { text, .. } => {
                 let id = self.store.add_message(
@@ -464,6 +506,9 @@ impl Node {
                 }
                 self.store.remove_packet(&packet_id)?;
                 self.last_sent.remove(&packet_id);
+            }
+            Inner::Signal { data } => {
+                self.events.push_back(Event::Signal { peer, data });
             }
         }
         Ok(())

@@ -1,8 +1,10 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'screens/call.dart';
 import 'screens/home.dart';
 import 'screens/name.dart';
 import 'screens/update_gate.dart';
+import 'src/call.dart';
 import 'src/core.dart';
 import 'theme.dart';
 
@@ -19,12 +21,20 @@ class VerseApp extends StatefulWidget {
 }
 
 class _VerseAppState extends State<VerseApp> {
-  late final Future<VerseCore> _core = VerseCore.start();
+  late final Future<VerseCore> _core = VerseCore.start().then((core) {
+    final calls = CallManager(core);
+    calls.incoming.listen((call) {
+      final name = core.contacts().where((c) => c.id == call.peer).firstOrNull?.name ?? 'Контакт';
+      openCallScreen(call, calls, name);
+    });
+    return core;
+  });
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Verse',
+      navigatorKey: callNavigator,
       debugShowCheckedModeBanner: false,
       theme: VerseTheme.light(),
       darkTheme: VerseTheme.dark(),
