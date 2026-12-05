@@ -71,7 +71,13 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
-      - run: flutter build ios --release --no-codesign
+      - name: flutter build ios
+        # Xcode hides linker errors behind "linker command failed"; print them.
+        run: |
+          flutter build ios --release --no-codesign -v > ios-build.log 2>&1 || {
+            grep -E -A25 "Undefined symbols|ld: |error:" ios-build.log | head -300
+            exit 1
+          }
 
   app-windows:
     runs-on: windows-latest

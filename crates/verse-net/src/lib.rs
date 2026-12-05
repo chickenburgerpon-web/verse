@@ -160,7 +160,20 @@ impl Net {
                     }
                 };
                 rt.block_on(async move {
-                    let worker = match Worker::new(config, ev_tx) {
+                    // A panic while building the swarm must come back as an
+                    // error with its message, not as a dead thread.
+                    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Worker::new(config, ev_tx)
+                    }))
+                    .unwrap_or_else(|p| {
+                        let msg = p
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| p.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "panic".into());
+                        Err(NetError::Start(msg))
+                    });
+                    let worker = match built {
                         Ok(w) => {
                             let _ = ready_tx.send(Ok(()));
                             w
@@ -782,8 +795,16 @@ async fn run_link(
 /// The system's DNS servers, or public ones if they cannot be read.
 fn dns_config() -> (libp2p::dns::ResolverConfig, libp2p::dns::ResolverOpts) {
     use hickory_resolver::config::NameServerConfig;
-    match hickory_resolver::system_conf::read_system_conf() {
-        Ok((c, o)) if !c.name_servers().is_empty() => (c, o),
+    // On Android hickory reads the DNS servers through JNI and needs an
+    // ndk-context that Flutter apps never set up: it panics. Phones use
+    // public resolvers instead.
+    let system = if cfg!(any(target_os = "android", target_os = "ios")) {
+        None
+    } else {
+        hickory_resolver::system_conf::read_system_conf().ok()
+    };
+    match system {
+        Some((c, o)) if !c.name_servers().is_empty() => (c, o),
         _ => {
             let servers = ["1.1.1.1", "8.8.8.8", "77.88.8.8"]
                 .iter()
