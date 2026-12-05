@@ -19,13 +19,17 @@ use std::path::Path;
 
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use verse_core::contact::clean_name;
 use verse_core::packet::Kind;
-use verse_core::ratchet::{Envelope, Ratchet, SignedPrekey};
+use verse_core::ratchet::{Envelope, PrekeyBundle, Ratchet, SignedPrekey};
 use verse_core::{
-    ContactCard, Fragmenter, Handshake, Identity, Packet, PublicIdentity, Reassembler, Session,
-    MAILBOX_PERIOD_MS,
+    ContactCard, Fragmenter, Handshake, Identity, Packet, PublicIdentity, Reassembler, Seed,
+    Session, SignedPost, CHANNEL_KEY, MAILBOX_PERIOD_MS,
 };
-use verse_store::{Contact, Message, MessageStatus, Store, StoreError, StoreKey};
+use verse_store::{
+    ChannelPost, Contact, ContactState, Group, Message, MessageStatus, Profile, Store, StoreError,
+    StoreKey,
+};
 
 /// How long a queued packet is kept and retried.
 pub const PACKET_TTL_MS: i64 = 7 * MAILBOX_PERIOD_MS;
@@ -39,6 +43,16 @@ pub const RELAY_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 pub const RELAY_CAP: usize = 500;
 /// Longest text message, in bytes of UTF-8.
 pub const MAX_TEXT: usize = 8 * 1024;
+/// Longest "about me", in bytes of UTF-8.
+pub const MAX_ABOUT: usize = 512;
+/// Largest profile picture, in bytes (a small JPEG made by the app).
+pub const MAX_AVATAR: usize = 10 * 1024;
+/// Most people in one group, us included.
+pub const MAX_GROUP: usize = 50;
+/// Most channel posts handed to a neighbour that is behind.
+pub const CHANNEL_CATCH_UP: u32 = 20;
+/// Name shown for someone who wrote to us before their profile arrived.
+pub const UNKNOWN_NAME: &str = "Новый контакт";
 /// Longest call signal (an SDP offer with many codecs is a few KB).
 pub const MAX_SIGNAL: usize = 32 * 1024;
 
@@ -59,6 +73,18 @@ pub enum NodeError {
     OwnCard,
     #[error("message is too long")]
     TooLong,
+    #[error("invalid profile")]
+    BadProfile,
+    #[error("unknown group")]
+    UnknownGroup,
+    #[error("only the group's creator can do that")]
+    NotGroupOwner,
+    #[error("a group holds at most {MAX_GROUP} people")]
+    GroupTooBig,
+    #[error("this is not the key of the update channel")]
+    WrongChannelKey,
+    #[error("only the creator can post to the update channel")]
+    NotChannelOwner,
 }
 
 pub type Result<T> = std::result::Result<T, NodeError>;
@@ -81,6 +107,12 @@ pub enum Event {
         id: i64,
         status: MessageStatus,
     },
+    /// A contact appeared (someone wrote to us) or changed their profile.
+    ContactUpdated(PublicIdentity),
+    /// A group was created, changed or removed.
+    GroupUpdated([u8; 16]),
+    /// A new post in the update channel.
+    ChannelPost(ChannelPost),
     /// A live call signal from a contact (offer, answer, ICE candidate,
     /// hang-up...). Not stored: it only matters while the call is on.
     Signal {
@@ -96,7 +128,8 @@ pub struct Output {
     pub data: Vec<u8>,
 }
 
-/// What travels inside the Double Ratchet.
+/// What travels inside the Double Ratchet. New variants go at the end only,
+/// so older apps can still read the ones they know.
 #[derive(Serialize, Deserialize)]
 enum Inner {
     Text {
@@ -110,6 +143,36 @@ enum Inner {
     Signal {
         data: String,
     },
+    /// The sender's profile, plus a prekey so we can add them to groups.
+    Profile {
+        version: i64,
+        name: String,
+        about: String,
+        avatar: Vec<u8>,
+        bundle: PrekeyBundle,
+    },
+    /// The full state of a group, sent by its owner to every member.
+    GroupInvite {
+        id: [u8; 16],
+        name: String,
+        /// Everyone except the owner (who is the sender): name and prekey.
+        members: Vec<(String, PrekeyBundle)>,
+    },
+    GroupText {
+        id: [u8; 16],
+        text: String,
+        sent_at: i64,
+    },
+    GroupLeave {
+        id: [u8; 16],
+    },
+}
+
+/// Body of an `Announce` packet sent to each new neighbour.
+#[derive(Serialize, Deserialize)]
+struct Hello {
+    /// Newest update-channel post we have.
+    channel_head: u64,
 }
 
 enum LinkState {
@@ -135,6 +198,7 @@ fn day_of(now: i64) -> u64 {
 pub struct Node {
     store: Store,
     me: Identity,
+    channel_key: [u8; 32],
     links: HashMap<LinkId, Link>,
     last_sent: HashMap<[u8; 16], i64>,
     outputs: VecDeque<Output>,
@@ -160,6 +224,7 @@ impl Node {
         Ok(Node {
             store,
             me,
+            channel_key: CHANNEL_KEY,
             links: HashMap::new(),
             last_sent: HashMap::new(),
             outputs: VecDeque::new(),
@@ -185,11 +250,49 @@ impl Node {
         &self.store
     }
 
-    pub fn set_name(&self, name: &str) -> Result<()> {
-        // Validate through the card rules before saving.
-        let prekey = self.store.current_prekey()?.expect("created on open");
-        ContactCard::new(&self.me, name, &prekey)?;
-        self.store.set_profile_name(name.trim())?;
+    /// Use another update channel (tests, private builds).
+    pub fn set_channel_key(&mut self, key: [u8; 32]) {
+        self.channel_key = key;
+    }
+
+    pub fn set_name(&mut self, name: &str, now: i64) -> Result<()> {
+        let p = self.store.profile()?;
+        self.set_profile(name, &p.about, p.avatar, now)
+    }
+
+    pub fn profile(&self) -> Result<Profile> {
+        Ok(self.store.profile()?)
+    }
+
+    /// Change our name, "about me" and picture. Contacts we talk to get the
+    /// new profile right away; others with their first message from us.
+    pub fn set_profile(
+        &mut self,
+        name: &str,
+        about: &str,
+        avatar: Option<Vec<u8>>,
+        now: i64,
+    ) -> Result<()> {
+        let name = clean_name(name).map_err(|_| NodeError::BadProfile)?;
+        let about = about.trim();
+        if about.len() > MAX_ABOUT || avatar.as_ref().is_some_and(|a| a.len() > MAX_AVATAR) {
+            return Err(NodeError::BadProfile);
+        }
+        let old = self.store.profile()?;
+        if old.name == name && old.about == about && old.avatar == avatar {
+            return Ok(());
+        }
+        self.store.set_profile(&Profile {
+            name,
+            about: about.to_string(),
+            avatar,
+            version: 0,
+        })?;
+        for c in self.store.contacts()? {
+            if self.store.session(&c.identity)?.is_some() {
+                self.send_profile_if_needed(&c.identity, now)?;
+            }
+        }
         Ok(())
     }
 
@@ -206,20 +309,288 @@ impl Node {
         if *card.identity() == self.me.public() {
             return Err(NodeError::OwnCard);
         }
-        let added_at = self
-            .store
-            .contact(card.identity())?
-            .map_or(now, |c| c.added_at);
-        let contact = Contact {
-            identity: *card.identity(),
-            name: card.name.clone(),
-            bundle: Some(card.bundle),
-            added_at,
+        let old = self.store.contact(card.identity())?;
+        let contact = match old {
+            // Keep the richer profile they sent us; just accept them.
+            Some(c) => Contact {
+                bundle: Some(card.bundle),
+                name: if c.profile_ver > 0 {
+                    c.name
+                } else {
+                    card.name.clone()
+                },
+                state: ContactState::Contact,
+                ..c
+            },
+            None => Contact {
+                identity: *card.identity(),
+                name: card.name.clone(),
+                bundle: Some(card.bundle),
+                added_at: now,
+                ..Default::default()
+            },
         };
         self.store.add_contact(&contact)?;
         // If they are already connected, deliver anything waiting for them.
         self.flush_to(&contact.identity, now)?;
         Ok(contact)
+    }
+
+    /// Accept someone who wrote to us first.
+    pub fn accept_contact(&mut self, who: &PublicIdentity) -> Result<()> {
+        if self.store.contact(who)?.is_none() {
+            return Err(NodeError::UnknownContact);
+        }
+        self.store.set_contact_state(who, ContactState::Contact)?;
+        Ok(())
+    }
+
+    fn send_profile_if_needed(&mut self, to: &PublicIdentity, now: i64) -> Result<()> {
+        let p = self.store.profile()?;
+        if p.version == 0 || self.store.profile_sent(to)? >= p.version {
+            return Ok(());
+        }
+        let prekey = self.store.current_prekey()?.expect("created on open");
+        let inner = Inner::Profile {
+            version: p.version,
+            name: p.name,
+            about: p.about,
+            avatar: p.avatar.unwrap_or_default(),
+            bundle: prekey.bundle(&self.me),
+        };
+        let packet = self.seal(to, &inner, now)?;
+        self.dispatch(to, &packet, now)?;
+        self.store.set_profile_sent(to, p.version)?;
+        Ok(())
+    }
+
+    // ---- groups ---------------------------------------------------------
+
+    /// Start a group with some of our contacts.
+    pub fn create_group(
+        &mut self,
+        name: &str,
+        members: &[PublicIdentity],
+        now: i64,
+    ) -> Result<Group> {
+        let name = clean_name(name).map_err(|_| NodeError::BadProfile)?;
+        let mut id = [0u8; 16];
+        OsRng.fill_bytes(&mut id);
+        let me = self.me.public();
+        let mut all = vec![me];
+        for m in members {
+            if !all.contains(m) {
+                all.push(*m);
+            }
+        }
+        let group = Group {
+            id,
+            name,
+            owner: me,
+            members: all,
+            created_at: now,
+            updated_at: now,
+        };
+        self.check_members(&group)?;
+        self.store.save_group(&group)?;
+        self.send_invites(&group, now)?;
+        Ok(group)
+    }
+
+    /// Add people to a group we created.
+    pub fn add_group_members(
+        &mut self,
+        id: &[u8; 16],
+        members: &[PublicIdentity],
+        now: i64,
+    ) -> Result<Group> {
+        let mut group = self.store.group(id)?.ok_or(NodeError::UnknownGroup)?;
+        if group.owner != self.me.public() {
+            return Err(NodeError::NotGroupOwner);
+        }
+        for m in members {
+            if !group.members.contains(m) {
+                group.members.push(*m);
+            }
+        }
+        group.updated_at = now;
+        self.check_members(&group)?;
+        self.store.save_group(&group)?;
+        self.send_invites(&group, now)?;
+        Ok(group)
+    }
+
+    /// Leave a group: the others stop sending to us, and it is deleted here.
+    pub fn leave_group(&mut self, id: &[u8; 16], now: i64) -> Result<()> {
+        let group = self.store.group(id)?.ok_or(NodeError::UnknownGroup)?;
+        let me = self.me.public();
+        for m in group.members.iter().filter(|m| **m != me) {
+            match self.seal(m, &Inner::GroupLeave { id: *id }, now) {
+                Ok(p) => self.dispatch(m, &p, now)?,
+                Err(NodeError::UnknownContact) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.store.remove_group(id)?;
+        Ok(())
+    }
+
+    /// Write to a group. Every member gets their own encrypted copy.
+    pub fn send_group_text(&mut self, id: &[u8; 16], text: &str, now: i64) -> Result<i64> {
+        if text.len() > MAX_TEXT {
+            return Err(NodeError::TooLong);
+        }
+        let group = self.store.group(id)?.ok_or(NodeError::UnknownGroup)?;
+        let me = self.me.public();
+        let msg = self.store.add_group_message(
+            id,
+            &me,
+            true,
+            text.as_bytes(),
+            now,
+            MessageStatus::Queued,
+            None,
+        )?;
+        let inner = Inner::GroupText {
+            id: *id,
+            text: text.to_string(),
+            sent_at: now,
+        };
+        for m in group.members.iter().filter(|m| **m != me) {
+            self.send_profile_if_needed(m, now).or_else(skip_unknown)?;
+            let packet = match self.seal(m, &inner, now) {
+                Ok(p) => p,
+                Err(NodeError::UnknownContact) => continue,
+                Err(e) => return Err(e),
+            };
+            self.store.link_packet(&packet.id, msg)?;
+            self.dispatch(m, &packet, now)?;
+        }
+        Ok(msg)
+    }
+
+    fn check_members(&self, group: &Group) -> Result<()> {
+        if group.members.len() > MAX_GROUP {
+            return Err(NodeError::GroupTooBig);
+        }
+        let me = self.me.public();
+        for m in group.members.iter().filter(|m| **m != me) {
+            if self.member_bundle(m)?.is_none() {
+                return Err(NodeError::UnknownContact);
+            }
+        }
+        Ok(())
+    }
+
+    /// A prekey of `who` we can pass on to other group members.
+    fn member_bundle(&self, who: &PublicIdentity) -> Result<Option<(String, PrekeyBundle)>> {
+        Ok(self
+            .store
+            .contact(who)?
+            .and_then(|c| c.bundle.map(|b| (c.name, b))))
+    }
+
+    fn send_invites(&mut self, group: &Group, now: i64) -> Result<()> {
+        let me = self.me.public();
+        let mut members = Vec::new();
+        for m in group.members.iter().filter(|m| **m != me) {
+            members.extend(self.member_bundle(m)?);
+        }
+        let inner = Inner::GroupInvite {
+            id: group.id,
+            name: group.name.clone(),
+            members,
+        };
+        for m in group.members.iter().filter(|m| **m != me) {
+            self.send_profile_if_needed(m, now).or_else(skip_unknown)?;
+            match self.seal(m, &inner, now) {
+                Ok(p) => self.dispatch(m, &p, now)?,
+                Err(NodeError::UnknownContact) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    // ---- update channel -------------------------------------------------
+
+    /// Whether this device holds the update channel's secret key.
+    pub fn is_channel_owner(&self) -> Result<bool> {
+        Ok(self.channel_public()? == Some(self.channel_key))
+    }
+
+    /// Public half of the channel key stored on this device, if any.
+    pub fn channel_public(&self) -> Result<Option<[u8; 32]>> {
+        Ok(self
+            .store
+            .channel_seed()?
+            .map(|s| Identity::from_seed(s).public().sign))
+    }
+
+    /// Make a new channel key on this device (the secret never leaves it)
+    /// and return its public half, to be built into the app as the
+    /// channel's key. Until then this device cannot post.
+    pub fn create_channel_key(&mut self) -> Result<[u8; 32]> {
+        if let Some(existing) = self.channel_public()? {
+            return Ok(existing);
+        }
+        let id = Identity::generate();
+        self.store.set_channel_seed(Some(id.seed()))?;
+        Ok(id.public().sign)
+    }
+
+    /// Install the channel's secret key on the creator's device.
+    pub fn import_channel_key(&mut self, seed: [u8; 32]) -> Result<()> {
+        let seed = Seed::from_bytes(seed);
+        if Identity::from_seed(seed.clone()).public().sign != self.channel_key {
+            return Err(NodeError::WrongChannelKey);
+        }
+        self.store.set_channel_seed(Some(&seed))?;
+        Ok(())
+    }
+
+    /// Publish a post. It spreads to everyone through the mesh.
+    pub fn post_to_channel(&mut self, text: &str, now: i64) -> Result<ChannelPost> {
+        if !self.is_channel_owner()? {
+            return Err(NodeError::NotChannelOwner);
+        }
+        let seed = self.store.channel_seed()?.expect("checked above");
+        let owner = Identity::from_seed(seed);
+        let seq = self.store.channel_head()? + 1;
+        let signed = SignedPost::new(&owner, seq, now, text.trim())?;
+        let packet = Packet::new(Kind::Channel, None, signed.encode()?);
+        let post = ChannelPost {
+            seq,
+            at: now,
+            text: signed.text.clone(),
+        };
+        self.store.add_channel_post(&post, &packet)?;
+        self.store.mark_seen(&packet.id, now)?;
+        self.spread(&packet, None)?;
+        self.events.push_back(Event::ChannelPost(post.clone()));
+        Ok(post)
+    }
+
+    fn on_channel_packet(&mut self, packet: Packet, from: LinkId, now: i64) -> Result<()> {
+        if !self.store.mark_seen(&packet.id, now)? {
+            return Ok(());
+        }
+        let Ok(signed) = SignedPost::decode(&packet.body) else {
+            return Ok(());
+        };
+        if signed.verify(&self.channel_key).is_err() {
+            return Ok(());
+        }
+        let post = ChannelPost {
+            seq: signed.seq,
+            at: signed.at,
+            text: signed.text,
+        };
+        if self.store.add_channel_post(&post, &packet)? {
+            self.events.push_back(Event::ChannelPost(post));
+            self.spread(&packet, Some(from))?;
+        }
+        Ok(())
     }
 
     // ---- app side -------------------------------------------------------
@@ -230,9 +601,12 @@ impl Node {
         if text.len() > MAX_TEXT {
             return Err(NodeError::TooLong);
         }
-        if self.store.contact(to)?.is_none() {
-            return Err(NodeError::UnknownContact);
+        let contact = self.store.contact(to)?.ok_or(NodeError::UnknownContact)?;
+        if contact.state != ContactState::Contact {
+            // Answering someone who wrote first accepts them.
+            self.store.set_contact_state(to, ContactState::Contact)?;
         }
+        self.send_profile_if_needed(to, now)?;
         let packet = self.seal(
             to,
             &Inner::Text {
@@ -249,14 +623,20 @@ impl Node {
             MessageStatus::Queued,
             Some(&packet.id),
         )?;
-        self.store.queue_packet(&packet, now + PACKET_TTL_MS)?;
+        self.dispatch(to, &packet, now)?;
+        Ok(id)
+    }
+
+    /// Queue a packet for `to` and send it on the best route we have now.
+    fn dispatch(&mut self, to: &PublicIdentity, packet: &Packet, now: i64) -> Result<()> {
+        self.store.queue_packet(packet, now + PACKET_TTL_MS)?;
         if self.open_peers().contains(to) {
             self.flush_to(to, now)?;
-        } else if self.spread(&packet, None)? {
+        } else if self.spread(packet, None)? {
             // No direct route: neighbours carry it on through the mesh.
             self.mark_sent(&packet.id)?;
         }
-        Ok(id)
+        Ok(())
     }
 
     /// Send a live call signal to a contact right now. Unlike text it is not
@@ -415,7 +795,12 @@ impl Node {
         // A fresh link: resend everything waiting for this peer right away,
         // then hand over what we carry for others (store-carry-forward).
         self.flush_now(&peer, now)?;
-        self.hand_over(link, &peer, now)
+        self.hand_over(link, &peer, now)?;
+        let hello = Hello {
+            channel_head: self.store.channel_head()?,
+        };
+        let body = postcard::to_allocvec(&hello).map_err(|_| verse_core::Error::Malformed)?;
+        self.send_on_link(link, &Packet::new(Kind::Announce, None, body))
     }
 
     /// Give a new neighbour our own undelivered packets for other people and
@@ -439,8 +824,11 @@ impl Node {
     }
 
     fn on_packet(&mut self, mut packet: Packet, from: LinkId, now: i64) -> Result<()> {
-        if packet.kind != Kind::Message {
-            return Ok(());
+        match packet.kind {
+            Kind::Message => {}
+            Kind::Channel => return self.on_channel_packet(packet, from, now),
+            Kind::Announce => return self.on_hello(&packet, from),
+            Kind::Ack => return Ok(()),
         }
         let Some(rcpt) = packet.recipient else {
             return Ok(());
@@ -458,25 +846,49 @@ impl Node {
         }
         if !self.store.mark_seen(&packet.id, now)? {
             // A repeat: our receipt was probably lost. Send it again.
-            if let Some(m) = self.store.message_by_packet(&packet.id)? {
-                if !m.outgoing {
-                    self.send_receipt(&m.peer, packet.id, now)?;
-                }
+            if let Some(peer) = self.store.seen_peer(&packet.id)? {
+                self.send_receipt(&peer, packet.id, now)?;
             }
             return Ok(());
         }
         let env = Envelope::decode(&packet.body)?;
-        let Some((ratchet, plain)) = self.open_envelope(&env)? else {
+        let Some((ratchet, plain)) = self.open_envelope(&env, now)? else {
             return Ok(());
         };
         let peer = *ratchet.peer();
-        self.store.save_session(&ratchet, now)?;
+        if self.store.contact(&peer)?.is_none() {
+            // Someone who has our card wrote first: show them as a request.
+            self.store.add_contact(&Contact {
+                identity: peer,
+                name: UNKNOWN_NAME.into(),
+                added_at: now,
+                state: ContactState::Request,
+                ..Default::default()
+            })?;
+            self.events.push_back(Event::ContactUpdated(peer));
+        }
         let Ok(inner) = postcard::from_bytes::<Inner>(&plain) else {
             // A kind of message from a newer version: skip it, keep the link.
             return Ok(());
         };
         match inner {
+            Inner::Receipt { packet_id } => return self.on_receipt(&peer, packet_id),
+            // Live call signals are not queued, so they need no receipt.
+            Inner::Signal { data } => {
+                self.events.push_back(Event::Signal { peer, data });
+                return Ok(());
+            }
+            _ => {}
+        }
+        self.store.set_seen_peer(&packet.id, &peer)?;
+        match inner {
+            Inner::Receipt { .. } | Inner::Signal { .. } => unreachable!("handled above"),
             Inner::Text { text, .. } => {
+                let c = self.store.contact(&peer)?.expect("added above");
+                if c.state == ContactState::Hidden {
+                    self.store.set_contact_state(&peer, ContactState::Request)?;
+                    self.events.push_back(Event::ContactUpdated(peer));
+                }
                 let id = self.store.add_message(
                     &peer,
                     false,
@@ -485,57 +897,218 @@ impl Node {
                     MessageStatus::Received,
                     Some(&packet.id),
                 )?;
-                let msg = self
-                    .store
-                    .message_by_packet(&packet.id)?
-                    .filter(|m| m.id == id)
-                    .expect("just stored");
-                self.events.push_back(Event::MessageReceived(msg));
-                self.send_receipt(&peer, packet.id, now)?;
+                self.push_received(id)?;
             }
-            Inner::Receipt { packet_id } => {
-                if let Some(m) = self.store.message_by_packet(&packet_id)? {
-                    if m.outgoing && m.peer == peer && m.status != MessageStatus::Delivered {
-                        self.store
-                            .set_message_status(m.id, MessageStatus::Delivered)?;
-                        self.events.push_back(Event::MessageStatus {
-                            id: m.id,
-                            status: MessageStatus::Delivered,
-                        });
+            Inner::Profile {
+                version,
+                name,
+                about,
+                avatar,
+                bundle,
+            } => self.on_profile(&peer, version, &name, &about, avatar, bundle)?,
+            Inner::GroupInvite { id, name, members } => {
+                self.on_invite(&peer, id, &name, members, now)?
+            }
+            Inner::GroupText { id, text, .. } => {
+                if let Some(g) = self.store.group(&id)? {
+                    if g.members.contains(&peer) && text.len() <= MAX_TEXT {
+                        let mid = self.store.add_group_message(
+                            &id,
+                            &peer,
+                            false,
+                            text.as_bytes(),
+                            now,
+                            MessageStatus::Received,
+                            Some(&packet.id),
+                        )?;
+                        self.push_received(mid)?;
                     }
                 }
-                self.store.remove_packet(&packet_id)?;
-                self.last_sent.remove(&packet_id);
             }
-            Inner::Signal { data } => {
-                self.events.push_back(Event::Signal { peer, data });
+            Inner::GroupLeave { id } => {
+                if let Some(mut g) = self.store.group(&id)? {
+                    // If the owner leaves, the rest can still talk; the
+                    // member list just cannot change any more.
+                    g.members.retain(|m| *m != peer);
+                    g.updated_at = now;
+                    self.store.save_group(&g)?;
+                    self.events.push_back(Event::GroupUpdated(id));
+                }
             }
+        }
+        self.send_receipt(&peer, packet.id, now)
+    }
+
+    fn push_received(&mut self, id: i64) -> Result<()> {
+        let msg = self.store.message(id)?.expect("just stored");
+        self.events.push_back(Event::MessageReceived(msg));
+        Ok(())
+    }
+
+    fn on_receipt(&mut self, peer: &PublicIdentity, packet_id: [u8; 16]) -> Result<()> {
+        if let Some(m) = self.store.message_by_packet(&packet_id)? {
+            let ours = m.outgoing && (m.peer == *peer || m.group.is_some());
+            if ours && m.status != MessageStatus::Delivered {
+                self.store
+                    .set_message_status(m.id, MessageStatus::Delivered)?;
+                self.events.push_back(Event::MessageStatus {
+                    id: m.id,
+                    status: MessageStatus::Delivered,
+                });
+            }
+        }
+        self.store.remove_packet(&packet_id)?;
+        self.last_sent.remove(&packet_id);
+        Ok(())
+    }
+
+    fn on_profile(
+        &mut self,
+        peer: &PublicIdentity,
+        version: i64,
+        name: &str,
+        about: &str,
+        avatar: Vec<u8>,
+        bundle: PrekeyBundle,
+    ) -> Result<()> {
+        let Some(mut c) = self.store.contact(peer)? else {
+            return Ok(());
+        };
+        if version <= c.profile_ver {
+            return Ok(());
+        }
+        let Ok(name) = clean_name(name) else {
+            return Ok(());
+        };
+        if about.len() > MAX_ABOUT || avatar.len() > MAX_AVATAR {
+            return Ok(());
+        }
+        if bundle.identity == *peer && bundle.verify().is_ok() {
+            c.bundle = Some(bundle);
+        }
+        c.name = name;
+        c.about = about.to_string();
+        c.avatar = (!avatar.is_empty()).then_some(avatar);
+        c.profile_ver = version;
+        self.store.add_contact(&c)?;
+        self.events.push_back(Event::ContactUpdated(*peer));
+        Ok(())
+    }
+
+    fn on_invite(
+        &mut self,
+        from: &PublicIdentity,
+        id: [u8; 16],
+        name: &str,
+        members: Vec<(String, PrekeyBundle)>,
+        now: i64,
+    ) -> Result<()> {
+        let old = self.store.group(&id)?;
+        if old.as_ref().is_some_and(|g| g.owner != *from) || members.len() >= MAX_GROUP {
+            return Ok(());
+        }
+        let Ok(name) = clean_name(name) else {
+            return Ok(());
+        };
+        let me = self.me.public();
+        let mut all = vec![*from];
+        for (n, b) in members {
+            let who = b.identity;
+            if who == me {
+                all.push(me);
+                continue;
+            }
+            if b.verify().is_err() || all.contains(&who) {
+                continue;
+            }
+            if self.store.contact(&who)?.is_none() {
+                let Ok(n) = clean_name(&n) else { continue };
+                self.store.add_contact(&Contact {
+                    identity: who,
+                    name: n,
+                    bundle: Some(b),
+                    added_at: now,
+                    state: ContactState::Hidden,
+                    ..Default::default()
+                })?;
+            }
+            all.push(who);
+        }
+        if !all.contains(&me) {
+            // We were removed from the group.
+            if old.is_some() {
+                self.store.remove_group(&id)?;
+                self.events.push_back(Event::GroupUpdated(id));
+            }
+            return Ok(());
+        }
+        self.store.save_group(&Group {
+            id,
+            name,
+            owner: *from,
+            members: all,
+            created_at: old.map_or(now, |g| g.created_at),
+            updated_at: now,
+        })?;
+        self.events.push_back(Event::GroupUpdated(id));
+        Ok(())
+    }
+
+    /// A neighbour told us how far its update channel goes: send it what
+    /// it is missing.
+    fn on_hello(&mut self, packet: &Packet, from: LinkId) -> Result<()> {
+        let Ok(hello) = postcard::from_bytes::<Hello>(&packet.body) else {
+            return Ok(());
+        };
+        let mut missing = self
+            .store
+            .channel_packets_after(hello.channel_head, CHANNEL_CATCH_UP)?;
+        missing.reverse();
+        for p in missing {
+            self.send_on_link(from, &p)?;
         }
         Ok(())
     }
 
     /// Find the session an envelope belongs to and decrypt it. Headers do
     /// not name the sender, so we try the sessions we have, then a new one
-    /// if the envelope starts a session. Only contacts are accepted.
-    fn open_envelope(&self, env: &Envelope) -> Result<Option<(Ratchet, Vec<u8>)>> {
+    /// if the envelope starts a session. Anyone who has our card may start
+    /// one; they show up as a message request.
+    fn open_envelope(&self, env: &Envelope, now: i64) -> Result<Option<(Ratchet, Vec<u8>)>> {
         if let Some(init) = env.init {
             if let Some(mut r) = self.store.session(&init.sender)? {
                 if let Ok(p) = r.decrypt(env) {
+                    self.store.save_session(&r, now)?;
                     return Ok(Some((r, p)));
                 }
             }
-            if self.store.contact(&init.sender)?.is_none() {
-                return Ok(None);
+            if let Some(mut r) = self.store.old_session(&init.sender)? {
+                if let Ok(p) = r.decrypt(env) {
+                    self.store.save_old_session(&r, now)?;
+                    return Ok(Some((r, p)));
+                }
             }
             let Some(prekey) = self.store.prekey(init.prekey_id)? else {
                 return Ok(None);
             };
-            return Ok(Ratchet::accept(&self.me, &prekey, env).ok());
+            let Ok((r, p)) = Ratchet::accept(&self.me, &prekey, env) else {
+                return Ok(None);
+            };
+            // We may have started our own session with them at the same
+            // moment: keep it for their replies to what we already sent.
+            self.store.archive_session(&init.sender)?;
+            self.store.save_session(&r, now)?;
+            return Ok(Some((r, p)));
         }
-        for mut r in self.store.sessions()? {
+        for (mut r, old) in self.store.all_sessions()? {
             if let Ok(p) = r.decrypt(env) {
                 if self.store.contact(r.peer())?.is_none() {
                     return Ok(None);
+                }
+                if old {
+                    self.store.save_old_session(&r, now)?;
+                } else {
+                    self.store.save_session(&r, now)?;
                 }
                 return Ok(Some((r, p)));
             }
@@ -697,3 +1270,11 @@ fn mailboxes(who: &PublicIdentity, now: i64) -> Vec<[u8; 16]> {
 
 #[cfg(test)]
 mod tests;
+
+/// Group fan-out goes on past members we cannot reach yet.
+fn skip_unknown(e: NodeError) -> Result<()> {
+    match e {
+        NodeError::UnknownContact => Ok(()),
+        e => Err(e),
+    }
+}

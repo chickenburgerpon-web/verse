@@ -94,7 +94,7 @@ impl Identity {
 }
 
 /// The public half of an identity: what goes into a QR code or invite.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PublicIdentity {
     pub sign: [u8; 32],
     pub dh: [u8; 32],
