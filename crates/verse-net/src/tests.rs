@@ -147,3 +147,19 @@ fn understands_rsa_peers() {
         assert!(matches!(a.iter().last(), Some(Protocol::P2p(_))));
     }
 }
+
+#[test]
+fn contact_who_comes_online_later_is_found_soon() {
+    // Boris looks first and misses; Anna announces afterwards. The retry
+    // backoff must find her well before the 90 s full lookup interval.
+    let hub = local(true, vec![]);
+    let hub_addr = addr_of(&hub);
+    let anna = local(true, vec![hub_addr.clone()]);
+    let boris = local(true, vec![hub_addr]);
+    let anna_box = [5u8; 16];
+    std::thread::sleep(Duration::from_secs(2));
+    boris.want(vec![anna_box]);
+    std::thread::sleep(Duration::from_secs(6));
+    anna.announce(vec![anna_box]);
+    wait(&boris, 45, |e| matches!(e, NetEvent::LinkUp { .. }).then_some(()));
+}
