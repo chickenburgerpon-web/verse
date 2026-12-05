@@ -134,3 +134,16 @@ fn unreachable_contact_is_reached_through_a_relay() {
     });
     assert_eq!(got, b"via relay");
 }
+
+#[test]
+fn understands_rsa_peers() {
+    // The public bootstrap nodes (Qm… ids) have RSA keys. Without the "rsa"
+    // feature their Noise handshake fails and we never join the DHT.
+    let key = identity::PublicKey::try_decode_protobuf(include_bytes!("test_rsa_pub.pb")).unwrap();
+    let id = key.to_peer_id().to_string();
+    assert!(id.starts_with("Qm"), "{id}");
+    for a in DEFAULT_BOOTSTRAP {
+        let a: Multiaddr = a.parse().unwrap();
+        assert!(matches!(a.iter().last(), Some(Protocol::P2p(_))));
+    }
+}

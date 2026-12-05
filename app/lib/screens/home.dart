@@ -6,6 +6,7 @@ import '../theme.dart';
 import 'add_contact.dart';
 import 'channel.dart';
 import 'chat.dart';
+import 'net_info.dart';
 import 'common.dart';
 import 'group_chat.dart';
 import 'my_code.dart';
@@ -186,6 +187,8 @@ class _BluetoothBanner extends StatelessWidget {
         if (core.net case final net?)
           ListTile(
             dense: true,
+            onTap: () => showNetInfo(context, core),
+            trailing: const Icon(Icons.info_outline, size: 18),
             leading: Icon(net.online ? Icons.public : Icons.public_off, color: scheme.primary),
             title: Text(
               !net.online
